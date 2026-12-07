@@ -1,16 +1,18 @@
-"""Robot agents. Each robot carries its own microphone + ASR and camera + dirt detector, plans its
-own path with A* on the console's shared map, and talks to the console only through the bus."""
+"""Robot agents. Each robot carries its own microphone + ASR and camera + dirt/obstacle detector,
+plans its own path with A* / WHCA* on the console's shared map, respects shoppers' social safety
+distance, tracks battery/water/dustbin, and talks to the console only through the bus."""
 from __future__ import annotations
 
 import math
 
 from .mapping import lidar_scan, make_rng
-from .pathfinding import astar, chebyshev, neighbors4, neighbors8
+from .pathfinding import astar, chebyshev, coop_astar, neighbors4, neighbors8
 from .perception import view_cells
 
 ROLE_LABEL = {"sweeper": "掃地機", "mopper": "拖地機", "arm": "障礙排除機"}
 DRAIN = {"move": 0.12, "work": 0.2, "idle": 0.01}  # % per tick: a full charge lasts about 7 minutes of driving
 HANDLE_TICKS = 4  # time for the arm to grasp or set down an obstacle
+DUSTBIN_PER_CELL = 5.0  # % dustbin fill per swept dirt cell
 
 
 class Robot:
@@ -21,6 +23,7 @@ class Robot:
         self.view = set()            # cells the camera saw this tick
         self.battery = float(battery)
         self.water = 100.0 if role == "mopper" else None
+        self.dustbin = 0.0 if role == "sweeper" else None
         self.asr, self.detector = asr, detector
         self.patience = patience  # ticks to wait for another robot before routing around it
         self.state = "idle"
@@ -34,7 +37,12 @@ class Robot:
         self.carrying = None
         self.wait = 0
         self.odometer = 0
-        self.scan_ends = []        # last lidar sweep, for the dashboard
+        self.yield_count = 0
+        self.active_ticks = 0
+        self.battery_used = 0.0
+        self.wet_wheels = 0       # secondary contamination tracking if sweeper drives over wet spill
+        self.fault = None         # None | "stuck" | "offline" | "sensor" | "battery_drain"
+        self.scan_ends = []       # last lidar sweep, for the dashboard
         self._lidar_rng = make_rng(sim.seed, rid)
 
     # ------------------------------------------------------------------ comms
@@ -48,10 +56,17 @@ class Robot:
         return text
 
     def status(self):
-        return {"pos": self.pos, "battery": round(self.battery, 1),
-                "water": None if self.water is None else round(self.water, 1),
-                "state": self.state, "mode": self.mode, "task": self.task["id"] if self.task else None,
-                "carrying": self.carrying.id if self.carrying else None}
+        return {
+            "pos": self.pos,
+            "battery": round(self.battery, 1),
+            "water": None if self.water is None else round(self.water, 1),
+            "dustbin": None if self.dustbin is None else round(self.dustbin, 1),
+            "state": self.state,
+            "mode": self.mode,
+            "task": self.task["id"] if self.task else None,
+            "carrying": self.carrying.id if self.carrying else None,
+            "fault": self.fault,
+        }
 
     def _on_message(self, m):
         if m.topic == "assign":
@@ -74,13 +89,26 @@ class Robot:
 
     # ------------------------------------------------------------------ main loop
     def step(self):
+        if self.fault == "offline":
+            # Radio/power offline: neither receives messages nor sends heartbeats
+            self.state = "fault"
+            self.path = []
+            return
         for m in self.sim.bus.receive(self.id):
             self._on_message(m)
+        if self.fault == "stuck":
+            self.state = "fault"
+            self._drain("idle")
+            if self.sim.reservations:
+                self.sim.reservations.reserve_path(self.id, self.pos, [], self.sim.tick, hold=2)
+            self.send("status", **self.status())
+            return
         self._perceive()
         if self.sim.lidar:
             self._scan()
         if self.busy:
             self._work_tick()
+            self.active_ticks += 1
         elif self.mode and self.pos == self.dock:
             self._at_dock()
         else:
@@ -88,20 +116,32 @@ class Robot:
             if goal is None:
                 self.state = "idle"
                 self._drain("idle")
+                if self.sim.reservations:
+                    self.sim.reservations.reserve_path(self.id, self.pos, [], self.sim.tick, hold=1)
             elif self.pos in goal:
                 self._arrive()
+                self.active_ticks += 1
             else:
                 self._move_toward(goal)
+                if self.state in ("moving", "cleaning", "grasping", "placing"):
+                    self.active_ticks += 1
         self.send("status", **self.status())
 
     def _drain(self, kind):
-        self.battery = max(0.0, self.battery - DRAIN[kind])
+        mult = 4.0 if self.fault == "battery_drain" else 1.0
+        used = DRAIN[kind] * mult
+        prev = self.battery
+        self.battery = max(0.0, self.battery - used)
+        self.battery_used += prev - self.battery
 
     # ------------------------------------------------------------------ perception
     def _perceive(self):
         w = self.sim.world
         in_view = []
+        obs_in_view = []
         self.view = view_cells(w, self.pos, self.heading)
+        if self.fault == "sensor":
+            return  # degraded camera/vision sensor sees nothing until repaired
         for c in self.view:
             d = w.dirt.get(c)
             if d:
@@ -110,25 +150,52 @@ class Robot:
                 self.reported_dirt.pop(c, None)
             oid = w.obstacle_cells.get(c)
             if oid:
-                self.local_blocked.add(c)
-                if (oid, c) not in self.reported_obs:
-                    self.reported_obs.add((oid, c))
-                    o = w.obstacles[oid]
-                    self.send("obstacle_detected", oid=oid, cell=c, kind=o.kind,
-                              movable=o.movable, stored=o.stored)
+                obs_in_view.append(w.obstacles[oid])
             else:
                 self.local_blocked.discard(c)
-        if self.sim.detect_source:  # Webots: YOLO on this robot's real camera frames
-            detections = self.sim.detect_source(self) or []
-        else:                       # 2D simulation: SimDetector reads the dirt in view
-            detections = self.detector.detect(self.pos, in_view)
-        # close look: the console believes there is dirt right next to me, but there is none (a false
-        # alarm from far away, or already gone) -> tell it, or it would keep sending robots here
+
+        # Dirt & obstacle detection: Webots YOLO (multi-class or dirt-only) vs 2D SimDetector
+        if self.sim.detect_source:
+            raw_dets = self.sim.detect_source(self) or []
+            dirt_dets = [d for d in raw_dets if getattr(d, "category", "dirt") == "dirt"]
+            vis_obs = [d for d in raw_dets if getattr(d, "category", "dirt") == "obstacle"]
+        else:
+            dirt_dets = self.detector.detect(self.pos, in_view)
+            vis_obs = self.detector.detect_obstacles(self.pos, obs_in_view) if self.sim.visual_obstacles else []
+
+        # Report obstacles: if visual obstacle mode is active (7-class YOLO or 2D visual_obstacles),
+        # match projected detections to obstacles; otherwise report obstacles seen in camera view.
+        if self.sim.visual_obstacles and (vis_obs or self.sim.detect_source):
+            for od in vis_obs:
+                oid = w.obstacle_cells.get(od.cell)
+                if oid is None:
+                    # Allow 1-cell projection tolerance when matching to a real obstacle
+                    oid = next((w.obstacle_cells[n] for n in neighbors8(od.cell) if n in w.obstacle_cells), None)
+                if oid is not None:
+                    o = w.obstacles[oid]
+                    cell = o.cell
+                    self.local_blocked.add(cell)
+                    if (oid, cell) not in self.reported_obs:
+                        self.reported_obs.add((oid, cell))
+                        self.send("obstacle_detected", oid=oid, cell=cell, kind=od.label if od.near else o.kind,
+                                  movable=o.movable, stored=o.stored)
+        else:
+            for o in obs_in_view:
+                c = o.cell
+                if c is None:
+                    continue
+                self.local_blocked.add(c)
+                if (o.id, c) not in self.reported_obs:
+                    self.reported_obs.add((o.id, c))
+                    self.send("obstacle_detected", oid=o.id, cell=c, kind=o.kind,
+                              movable=o.movable, stored=o.stored)
+
+        # Close look: console believes there is dirt right next to me, but there is none -> withdraw
         absent = [c for c in [self.pos] + neighbors8(self.pos)
                   if c in self.sim.console.known_dirt and c not in w.dirt]
         if absent:
             self.send("no_dirt", cells=absent)
-        for det in detections:
+        for det in dirt_dets:
             if self.reported_dirt.get(det.cell) != det.label:
                 self.reported_dirt[det.cell] = det.label
                 self.send("dirt_detected", cell=det.cell, label=det.label,
@@ -180,28 +247,89 @@ class Robot:
         return d.kind in ("dry", "mixed") if self.role == "sweeper" else d.kind == "wet"
 
     def _known_blocked(self, c):
-        return c in self.local_blocked or c in self.sim.console.no_go_core
+        con = self.sim.console
+        if c in self.local_blocked or c in con.no_go_core:
+            return True
+        # Temporary custom forbidden zones (construction/safety cordon) block all robots unless already inside
+        if c in con.custom_no_go and c != self.pos:
+            return True
+        return False
 
     def _passable(self, c):
         # plan only on what the shared map knows is floor (unknown space and walls are off limits)
         return self.sim.console.map.is_free(c) and not self._known_blocked(c)
 
     def _hazard_cost(self, c):
-        return 8 if self.role != "arm" and c in self.sim.console.no_go_buffer else 0
+        cost = 0
+        con = self.sim.console
+        if self.role != "arm" and c in con.no_go_buffer:
+            cost += 8
+        # Freshly mopped slippery floor: non-moppers softly avoid while drying
+        if self.role != "mopper" and self.sim.world.is_wet_floor(c, self.sim.tick):
+            cost += 6
+        # Social safety buffer around shoppers
+        if self.sim.people.enabled:
+            for p in self.sim.people.people:
+                dist = chebyshev(c, p.pos)
+                if dist == 0:
+                    cost += 25
+                elif dist == 1:
+                    cost += 10
+        return cost
 
     def _replan(self, goal, avoid_robots=False):
         others = {r.pos for r in self.sim.robots if r is not self} if avoid_robots else set()
-        return astar(self.pos, goal, lambda c: self._passable(c) and c not in others, self._hazard_cost)
+        people_cells = self.sim.people.cells() if self.sim.people.enabled else set()
+
+        def can_walk(c):
+            return self._passable(c) and c not in others and c not in people_cells
+
+        if self.sim.path_planner == "whca" and self.sim.reservations is not None:
+            path = coop_astar(self.pos, goal, can_walk, self.sim.reservations, self.id,
+                              self.sim.tick, extra_cost=self._hazard_cost)
+            if path is not None:
+                self.sim.reservations.reserve_path(self.id, self.pos, path, self.sim.tick)
+            return path
+        return astar(self.pos, goal, can_walk, self._hazard_cost)
 
     def _move_toward(self, goal):
-        if not self.path or self.path[-1] not in goal or not self._passable(self.path[0]):
+        need_replan = (not self.path or self.path[-1] not in goal
+                       or (self.path[0] != self.pos and not self._passable(self.path[0])))
+        if not need_replan and self.sim.path_planner == "whca" and self.sim.reservations is not None:
+            # Check if a higher-priority robot newly reserved our next spacetime step
+            if self.sim.reservations.conflict(self.id, self.pos, self.path[0], self.sim.tick):
+                need_replan = True
+        if need_replan:
             self.path = self._replan(goal)
             if self.path is None:
                 self.path = []
                 self._unreachable()
                 return
+        if not self.path:
+            return
         nxt = self.path[0]
+        # Explicit WHCA* wait-in-place step
+        if nxt == self.pos:
+            self.path.pop(0)
+            self.state = "waiting"
+            self.yield_count += 1
+            self._drain("idle")
+            if self.sim.reservations:
+                self.sim.reservations.reserve_path(self.id, self.pos, self.path, self.sim.tick)
+            return
         here = self.pos
+        # Respect shoppers: never collide with a person
+        if self.sim.people.enabled and nxt in self.sim.people.cells():
+            self.wait += 1
+            self.state = "waiting"
+            self.sim.people.person_yields += 1
+            self._drain("idle")
+            if self.wait >= 2:
+                detour = self._replan(goal, avoid_robots=True)
+                if detour:
+                    self.path = detour
+                self.wait = 0
+            return
         if self.sim.try_move(self, nxt):
             self.heading = math.atan2(nxt[1] - here[1], nxt[0] - here[0])
             self.path.pop(0)
@@ -209,17 +337,35 @@ class Robot:
             self.odometer += 1
             self.state = "moving"
             self._drain("move")
+            if self.sim.reservations:
+                self.sim.reservations.reserve_path(self.id, self.pos, self.path, self.sim.tick)
+            self._check_wheel_tracking()
             return
         self.wait += 1
         self.state = "waiting"
+        self.yield_count += 1
         self._drain("idle")
-        if self.wait == self.patience:
+        if self.wait >= self.patience:
             blocker = next((r.id for r in self.sim.robots if r.pos == nxt), None)
             detour = self._replan(goal, avoid_robots=True)
             if detour:
                 self.path = detour
                 self.send("yield", to=blocker, cell=nxt)
             self.wait = 0
+
+    def _check_wheel_tracking(self):
+        """Secondary contamination: sweeper driving over uncleaned wet dirt can track liquid nearby."""
+        if self.role != "sweeper" or not self.sim.physics.get("track_contamination", False):
+            return
+        w = self.sim.world
+        d = w.dirt.get(self.pos)
+        if d and d.kind == "wet":
+            self.wet_wheels = 1
+            return
+        if self.wet_wheels > 0 and self.pos not in w.dirt and self.pos not in w.docks:
+            self.wet_wheels -= 1
+            if len(w.dirt) < self.sim.events.max_dirt:
+                w.add_dirt(self.pos, "wet", tick=self.sim.tick)
 
     def _unreachable(self):
         t = self.task
@@ -252,25 +398,34 @@ class Robot:
         done, residue = [], []
         if self.role == "arm":
             return done
+        dry_ticks = int(self.sim.physics.get("wet_dry_ticks", 0))
         for c in [self.pos] + neighbors8(self.pos):
             d = w.dirt.get(c)
             if not d:
                 continue
-            if self.role == "sweeper" and d.kind == "dry":
+            if self.role == "sweeper" and d.kind == "dry" and (self.dustbin is None or self.dustbin < 99.0):
+                created = d.created
                 del w.dirt[c]
-                done.append(c)
-            elif self.role == "sweeper" and d.kind == "mixed":
+                if self.dustbin is not None:
+                    self.dustbin = min(100.0, self.dustbin + DUSTBIN_PER_CELL)
+                done.append((c, created))
+            elif self.role == "sweeper" and d.kind == "mixed" and (self.dustbin is None or self.dustbin < 99.0):
                 d.kind = "wet"  # solids swept up, liquid left behind for the mopper
+                if self.dustbin is not None:
+                    self.dustbin = min(100.0, self.dustbin + DUSTBIN_PER_CELL)
                 residue.append(c)
             elif self.role == "mopper" and d.kind == "wet" and self.water >= 2:
+                created = d.created
                 del w.dirt[c]
                 self.water -= 2
-                done.append(c)
+                if dry_ticks > 0:
+                    w.mark_wet_floor(c, self.sim.tick + dry_ticks)
+                done.append((c, created))
         if done:
-            self.send("dirt_cleaned", cells=done)
+            self.send("dirt_cleaned", cells=[c for c, _ in done], created=[cr for _, cr in done])
         if residue:
             self.send("residue", cells=residue)
-        return done + residue
+        return [c for c, _ in done] + residue
 
     def _work_tick(self):
         self.busy -= 1
@@ -316,7 +471,11 @@ class Robot:
         self.battery = min(100.0, self.battery + 2.0)
         if self.water is not None:
             self.water = min(100.0, self.water + 5.0)
-        full = self.battery >= 95 and (self.water is None or self.water >= 95)
+        if self.dustbin is not None:
+            self.dustbin = max(0.0, self.dustbin - 20.0)
+        full = (self.battery >= 95
+                and (self.water is None or self.water >= 95)
+                and (self.dustbin is None or self.dustbin <= 5))
         if self.mode == "charge" and full:
             self.mode = "park"
             self.send("charged")

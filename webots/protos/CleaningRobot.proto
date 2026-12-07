@@ -1,9 +1,9 @@
 #VRML_SIM R2025b utf8
 # Round differential-drive floor robot (about 34 cm across), used for the sweepers, the mopper and,
-# with a different colour, the obstacle-removal robot. GPS + compass for pose, a front camera for the
-# dirt detector and a 2D lidar (13 cm above the floor: it sees walls, shelves, boxes and carts, but not
-# cables on the floor or the other robots, whose bodies end at 10.5 cm). In the console world each
-# robot radios its lidar scans + GPS/compass pose to the console, which builds the shared map from them.
+# with a different colour + optional front gripper fork, the obstacle-removal robot.
+# Equipped with wheel encoders (PositionSensors), GPS + compass, front camera (with Recognition
+# segmentation for YOLO dataset generation), 2D 360-deg lidar, lidar emitter (ch 7), and command
+# receiver (ch 8, for physics differential-drive mode).
 
 PROTO CleaningRobot [
   field SFVec3f    translation    0 0 0
@@ -15,6 +15,7 @@ PROTO CleaningRobot [
   field SFColor    color          0.24 0.81 0.56
   field SFInt32    cameraWidth    320
   field SFInt32    cameraHeight   240
+  field SFBool     hasArm         FALSE
 ]
 {
   Robot {
@@ -46,7 +47,10 @@ PROTO CleaningRobot [
       }
       HingeJoint {
         jointParameters HingeJointParameters { axis 0 1 0 anchor 0 0.13 0.035 }
-        device [ RotationalMotor { name "left wheel motor" maxVelocity 20 } ]
+        device [
+          RotationalMotor { name "left wheel motor" maxVelocity 20 }
+          PositionSensor { name "left wheel sensor" }
+        ]
         endPoint Solid {
           translation 0 0.13 0.035
           rotation 1 0 0 1.5708
@@ -63,7 +67,10 @@ PROTO CleaningRobot [
       }
       HingeJoint {
         jointParameters HingeJointParameters { axis 0 1 0 anchor 0 -0.13 0.035 }
-        device [ RotationalMotor { name "right wheel motor" maxVelocity 20 } ]
+        device [
+          RotationalMotor { name "right wheel motor" maxVelocity 20 }
+          PositionSensor { name "right wheel sensor" }
+        ]
         endPoint Solid {
           translation 0 -0.13 0.035
           rotation 1 0 0 1.5708
@@ -71,6 +78,20 @@ PROTO CleaningRobot [
           name "right wheel"
           boundingObject USE WHEEL
           physics Physics { density -1 mass 0.05 }
+        }
+      }
+      HingeJoint {
+        jointParameters HingeJointParameters { axis 0 1 0 anchor 0.14 0 0.09 minStop -0.9 maxStop 0.2 }
+        device [ RotationalMotor { name "arm lift motor" maxVelocity 3.0 } ]
+        endPoint Solid {
+          translation 0.19 0 0.09
+          children [
+            Shape {
+              appearance PBRAppearance { baseColor 0.25 0.28 0.32 roughness 0.5 metalness 0.4 }
+              geometry Box { size 0.10 0.02 0.015 }
+            }
+          ]
+          name "arm lift"
         }
       }
       GPS { }
@@ -82,7 +103,7 @@ PROTO CleaningRobot [
         fieldOfView 1.2
         width IS cameraWidth
         height IS cameraHeight
-        recognition Recognition { maxRange 6 occlusion 1 segmentation TRUE }  # pixel-exact labels for YOLO data
+        recognition Recognition { maxRange 6 occlusion 1 segmentation TRUE }
       }
       Lidar {
         translation 0 0 0.13
@@ -91,9 +112,10 @@ PROTO CleaningRobot [
         numberOfLayers 1
         minRange 0.18
         maxRange 4
-        noise 0.005  # 2 cm standard deviation
+        noise 0.005
       }
       Emitter { name "lidar emitter" channel 7 }
+      Receiver { name "cmd receiver" channel 8 }
     ]
     boundingObject Group {
       children [

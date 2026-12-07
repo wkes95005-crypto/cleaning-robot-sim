@@ -4,7 +4,11 @@
     python3 run.py --headless 1500 # run without UI and print a summary
 """
 import argparse
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent

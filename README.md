@@ -198,3 +198,31 @@ python3 webots/make_world.py
   - **近距離確認**：機器人到旁邊發現其實沒有髒污，就請中控台撤銷，之後 5 分鐘內遠處對同一格的偵測不再採信（冷凍區淺藍色地板偶爾會被當成液體）。
   - 實測：2 分鐘內清掉 16 格中的 15 格、搬走 3 個障礙物，無碰撞。
 - 2D 版沒有鏡頭影像，仍用模擬偵測器。
+
+## 擴充功能總覽
+
+### 1. 動態顧客模擬與清潔物理（`[people]`、`[physics]`）
+- **顧客與店員（`sim/people.py`）**：顧客由入口進入、逛各貨架區、在收銀區排隊後離場，停留時有機率掉落垃圾；機器人自動保持社交安全距離並禮讓行人，中控台會避開擁擠區域的例行清潔。
+- **集塵盒、濕滑乾燥與二次污染**：掃地機新增集塵盒容量（滿 90% 自動回站傾倒）；拖地機拖完後標記乾燥警示區（其他機器人與顧客優先繞行）；未清理的液體久置會緩慢擴散，被踩踏還會留下濕腳印二次污染。
+
+### 2. 多機協同、智慧派工、熱區巡邏與故障容錯（`[dispatch]`、`[comms]`）
+- **WHCA* 時空協同避碰（`sim/pathfinding.py`）**：`ReservationTable`＋`coop_astar` 以時空視窗預約防止窄走道對向死鎖與交換碰撞，可與原本單步反應繞道即時切換對比。
+- **智慧派工與 UCB 熱區自適應巡邏（`sim/console.py`）**：以 BFS 實際路程＋防滑緊急度（入口／收銀／生鮮液體優先）＋能源可行性評估成本；巡邏依歷史發現的髒污熱力圖以 UCB1 動態加權高頻區域。
+- **故障注入、心跳看門狗與通訊退化（`sim/bus.py`）**：支援隨機掉包、延遲抖動、弱訊區與單機故障注入（卡死、斷線、感測異常、異常耗電）；斷線逾時自動釋放原任務交由健康機器人接手。
+
+### 3. 全視覺多類 YOLO、2D 定位與 Webots 物理驅動
+- **7 類全視覺偵測**：`dataset_maker.py` 支援同時產生髒污（`dry`/`wet`/`mixed`）與障礙物（`box`/`cart`/`pallet`/`cable`）標註；`sim/perception.py` 依物體幾何將 2D 框反投影到地板，可端對端視覺辨識光達掃不到的地面電線。
+- **2D 定位與真實差速驅動（`sim/localization.py`、`camera_feed.py`、`fleet_bridge.py`）**：內建純 Python 2D 粒子濾波（MCL）與 2D 掃描匹配（`scan_match_2d`）；設定 `CLEANSIM_DRIVE_MODE=physics` 可讓 Webots 改用真實差速輪馬達＋編碼器里程計＋掃描匹配行駛，並同步鏡像 3D 顧客與機械手臂舉升。
+
+### 4. 擴充 LLM 多輪互動、自訂區域／禁區與 TTS 播報
+- **進階語音指令（`sim/planner.py`）**：支援狀態查詢（`query_status`）、取消任務（`cancel_task`）、緊急優先（`prioritize`）、延後排程（`schedule`，如「30秒後去拖入口」）、臨時施工禁區（`forbid_zone`／`unforbid_zone`）、以及模糊指令多輪追問（`clarify`）。
+- **任意自訂區域與跨平台本機 ASR（`tools/asr_server.py`）**：儀表板可框選任意新區域名稱與臨時禁區，動態更新 LLM JSON Schema 與 Whisper 詞彙 Prompt；`asr_server.py` 自動依序偵測 `mlx-whisper`（macOS）→ `faster-whisper`（Linux/Windows）→ `openai-whisper`。儀表板支援各機器人獨立音色瀏覽器 TTS 語音回覆。
+
+### 5. 多場地地圖編輯器、KPI 趨勢圖、回放與策略 Benchmark
+- **多場地切換與編輯**：內建 `supermarket`（標準賣場）、`convenience`（便利超商）、`warehouse`（窄走道倉儲），儀表板可直接畫牆／拆牆並另存 JSON 場地。
+- **即時 KPI、熱力圖與時間軸回放（`sim/recorder.py`）**：儀表板新增髒污熱力圖疊層、MTTD/MTTR 與即時遙測折線圖、時間軸回放拖曳、以及 CSV／回放 JSON 匯出匯入。
+- **多策略自動化基準評測（`tools/benchmark.py`）**：
+  ```bash
+  python3 tools/benchmark.py --seeds 3 --ticks 1000 --people --csv report.csv
+  python3 tools/eval_planner.py --extended --rule-only
+  ```

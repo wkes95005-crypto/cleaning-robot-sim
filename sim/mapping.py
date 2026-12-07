@@ -11,7 +11,8 @@ How the map is built (the way a real fleet does it, minus localisation: robots k
    different frontier until none is left, then saves the map.
 
 The lidar sits on top of the robot: it sees walls, shelves, boxes, carts and pallets, but not a cable
-lying on the floor (only the camera finds those). Other robots are filtered out of the scans.
+lying on the floor (only the camera finds those). Other robots and moving shoppers are filtered out
+of the static map scans.
 """
 from __future__ import annotations
 
@@ -101,45 +102,59 @@ def scan_from_ranges(x, y, yaw, ranges, fov, max_range, cell_m=0.5, width=W, hei
 class OccupancyMap:
     """The console's map, shared by every robot: log-odds per cell, unknown until scanned."""
 
-    def __init__(self):
-        self.l = [[0.0] * W for _ in range(H)]
+    def __init__(self, w=W, h=H):
+        self.w = int(w)
+        self.h = int(h)
+        self.l = [[0.0] * self.w for _ in range(self.h)]
         self.version = 0
 
     # ------------------------------------------------------------------ queries
+    def in_bounds(self, c):
+        return 0 <= c[0] < self.w and 0 <= c[1] < self.h
+
     def odds(self, c):
         return self.l[c[1]][c[0]]
 
     def known(self, c):
-        return 0 <= c[0] < W and 0 <= c[1] < H and abs(self.l[c[1]][c[0]]) >= OCC
+        return self.in_bounds(c) and abs(self.l[c[1]][c[0]]) >= OCC
 
     def is_free(self, c):
-        return 0 <= c[0] < W and 0 <= c[1] < H and self.l[c[1]][c[0]] <= FREE
+        return self.in_bounds(c) and self.l[c[1]][c[0]] <= FREE
 
     def is_occupied(self, c):
-        return 0 <= c[0] < W and 0 <= c[1] < H and self.l[c[1]][c[0]] >= OCC
+        return self.in_bounds(c) and self.l[c[1]][c[0]] >= OCC
 
     def free_cells(self):
-        return [(x, y) for y in range(H) for x in range(W) if self.l[y][x] <= FREE]
+        return [(x, y) for y in range(self.h) for x in range(self.w) if self.l[y][x] <= FREE]
 
     # ------------------------------------------------------------------ updates
     def update(self, free, hits):
         for x, y in free:
-            self.l[y][x] = max(L_MIN, self.l[y][x] + L_FREE)
+            if 0 <= x < self.w and 0 <= y < self.h:
+                self.l[y][x] = max(L_MIN, self.l[y][x] + L_FREE)
         for x, y in hits:
-            self.l[y][x] = min(L_MAX, self.l[y][x] + L_HIT)
+            if 0 <= x < self.w and 0 <= y < self.h:
+                self.l[y][x] = min(L_MAX, self.l[y][x] + L_HIT)
         self.version += 1
 
     def mark_free(self, cells):
         """Cells a robot stands on or has driven through are certainly floor."""
         for x, y in cells:
-            self.l[y][x] = L_MIN
+            if 0 <= x < self.w and 0 <= y < self.h:
+                self.l[y][x] = L_MIN
+
+    def mark_wall(self, cells):
+        for x, y in cells:
+            if 0 <= x < self.w and 0 <= y < self.h:
+                self.l[y][x] = L_MAX
+        self.version += 1
 
     @classmethod
     def from_world(cls, world):
         """The map a finished survey would give: used when mapping is turned off."""
-        m = cls()
-        for y in range(H):
-            for x in range(W):
+        m = cls(world.w, world.h)
+        for y in range(world.h):
+            for x in range(world.w):
                 m.l[y][x] = L_MAX if (x, y) in world.walls else L_MIN
         return m
 
@@ -150,16 +165,16 @@ class OccupancyMap:
         or boxed in by walls, is wall. Returns how many cells were filled."""
         filled = 0
         for _ in range(2):
-            for y in range(H):
-                for x in range(W):
+            for y in range(self.h):
+                for x in range(self.w):
                     if abs(self.l[y][x]) >= OCC:
                         continue
-                    around = [n for n in neighbors4((x, y)) if 0 <= n[0] < W and 0 <= n[1] < H]
+                    around = [n for n in neighbors4((x, y)) if self.in_bounds(n)]
                     free = sum(self.is_free(n) for n in around)
                     walls = sum(self.is_occupied(n) for n in around)
                     if free >= 3:
                         self.l[y][x] = L_MIN
-                    elif x in (0, W - 1) or y in (0, H - 1) or walls == len(around):
+                    elif x in (0, self.w - 1) or y in (0, self.h - 1) or walls == len(around):
                         self.l[y][x] = L_MAX
                     else:
                         continue
@@ -170,7 +185,7 @@ class OccupancyMap:
     # ------------------------------------------------------------------ frontiers
     def _open_space(self, min_unknown):
         """Unknown cells in patches of at least `min_unknown` cells: the space still worth exploring."""
-        unknown = {(x, y) for y in range(H) for x in range(W) if abs(self.l[y][x]) < OCC}
+        unknown = {(x, y) for y in range(self.h) for x in range(self.w) if abs(self.l[y][x]) < OCC}
         open_space = set()
         seen = set()
         for start in unknown:
@@ -196,12 +211,12 @@ class OccupancyMap:
         drop for a while when a robot turns into a new aisle and the open edge grows."""
         open_space = self._open_space(min_unknown)
         closed = opened = 0
-        for y in range(H):
-            for x in range(W):
+        for y in range(self.h):
+            for x in range(self.w):
                 if self.l[y][x] > FREE:
                     continue
                 for n in neighbors4((x, y)):
-                    if not (0 <= n[0] < W and 0 <= n[1] < H) or self.l[n[1]][n[0]] >= OCC:
+                    if not self.in_bounds(n) or self.l[n[1]][n[0]] >= OCC:
                         closed += 1
                     elif n in open_space:
                         opened += 1
@@ -214,7 +229,7 @@ class OccupancyMap:
         cell next to a wall now and then drifts back to "unknown", and chasing those would never end.
         """
         open_space = self._open_space(min_unknown)
-        cells = {(x, y) for y in range(H) for x in range(W)
+        cells = {(x, y) for y in range(self.h) for x in range(self.w)
                  if self.l[y][x] <= FREE and any(n in open_space for n in neighbors4((x, y)))}
         groups = []
         while cells:
@@ -235,16 +250,17 @@ class OccupancyMap:
         return "".join("#" if v >= OCC else "." if v <= FREE else "?" for row in self.l for v in row)
 
     def to_json(self, zones, meta):
-        rows = [self.chars()[y * W:(y + 1) * W] for y in range(H)]
-        return json.dumps({"w": W, "h": H, "rows": rows, "zones": zones, **meta}, ensure_ascii=False, indent=1)
+        rows = [self.chars()[y * self.w:(y + 1) * self.w] for y in range(self.h)]
+        return json.dumps({"w": self.w, "h": self.h, "rows": rows, "zones": zones, **meta}, ensure_ascii=False, indent=1)
 
     @classmethod
     def from_json(cls, text):
         data = json.loads(text)
-        m = cls()
+        m = cls(data.get("w", W), data.get("h", H))
         for y, row in enumerate(data["rows"]):
             for x, ch in enumerate(row):
-                m.l[y][x] = L_MAX if ch == "#" else L_MIN if ch == "." else 0.0
+                if y < m.h and x < m.w:
+                    m.l[y][x] = L_MAX if ch == "#" else L_MIN if ch == "." else 0.0
         return m, {k: tuple(v) for k, v in data.get("zones", {}).items()}, data
 
 

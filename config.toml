@@ -1,10 +1,11 @@
-# 模型與後端都在這裡切換，程式碼不用改。
+# 模型、演算法策略與模擬環境都在這裡切換，程式碼不用改。
 
 [sim]
 seed = 7
 ticks_per_second = 6     # 儀表板播放速度（每 tick = 模擬 0.5 秒）
 latency_ticks = 1        # 機器人 ↔ 中控台的通訊延遲
 scenario = "default"     # default：預設賣場情境；empty：空場地
+layout = "supermarket"   # supermarket（標準賣場）| convenience（便利超商）| warehouse（窄走道倉儲）
 
 [mapping]                # 機器人用光達探索並建出共用地圖
 mode = "auto"            # auto：有存檔就載入，沒有就先探索建圖再存檔；explore：每次都重新建圖；given：直接給地圖（不建圖）
@@ -17,6 +18,33 @@ mean_interval_s = 20     # 平均每 20 秒（模擬時間）發生一件
 max_dirt = 30            # 場上髒污格數上限
 max_obstacles = 6        # 場上（未入庫）障礙物上限
 
+[people]                 # 動態顧客與店員模擬（逛貨架、收銀排隊、偶爾掉垃圾、機器人保持社交安全距離）
+enabled = true
+count = 6                # 場上同時活動的人數上限
+speed_interval = 2       # 每 2 tick 走一格（0.5 m/s，比機器人慢）
+litter_prob = 0.06       # 每次停留不小心掉垃圾的機率
+crowd_threshold = 3      # 單一區域超過此人數視為擁擠，延後非緊急例行清潔
+track_wet = true         # 踩到未清液體會帶出濕腳印（二次污染）
+
+[physics]                # 清潔物理細節
+wet_dry_ticks = 30       # 拖完地後濕滑警示持續時間（30 tick = 15 秒）
+liquid_spread = true     # 液體久未清理時緩慢向周圍擴散
+spread_interval_ticks = 140
+track_contamination = true  # 踩過未清液體造成二次沾染
+
+[dispatch]               # 多機調度與路徑協同演算法
+cost_policy = "smart"    # smart：BFS 實際路程 + 防滑緊急度 + 能源可行性；manhattan：簡化曼哈頓距離
+patrol_policy = "adaptive"  # adaptive：UCB 熱區自適應巡邏；round_robin：固定輪詢
+path_planner = "whca"    # whca：時空預約協同 A*（防窄道死鎖）；reactive：單步預約 + 超時繞道
+whca_horizon = 12        # WHCA* 時空視窗步數
+crowd_avoid = true       # 例行任務避開擁擠區域
+
+[comms]                  # 無線通訊品質退化模擬（預設關閉；可調高 drop_rate 測試容錯）
+drop_rate = 0.0          # 一般遙測訊息隨機掉封包率（0.0 ~ 0.5）
+jitter_ticks = 0         # 隨機延遲抖動（tick）
+weak_zones = ["倉儲區"]  # 訊號較弱區域（僅在 drop_rate > 0 或需要測試時啟用）
+weak_drop_rate = 0.0
+
 [planner]                # 中控台上的任務規劃器（LLM）
 backend = "ollama"       # ollama：本地 LLM（Ollama 沒開時自動改用規則）；rule：關鍵字規則（不需模型）
 model = "gemma3:4b"      # backend = "ollama" 時使用，例如 gemma3:4b、gemma3:12b、llama3.1:8b、phi4-mini
@@ -25,14 +53,15 @@ timeout = 60
 
 [asr]                    # 每台機器人機上的語音轉文字
 backend = "whisper"      # whisper：儀表板 🎤 錄音交給本機 Whisper（.venv-asr，自動啟動）；text：只用打字或瀏覽器辨識
-model = "mlx-community/whisper-large-v3-turbo"   # 或 mlx-community/whisper-small-mlx（較快、較不準）
+model = "mlx-community/whisper-large-v3-turbo"   # macOS MLX 或跨平台 faster-whisper（large-v3-turbo / small）
 url = "http://127.0.0.1:8791"
 
-[detector]               # 每台機器人鏡頭上的髒污偵測
+[detector]               # 每台機器人鏡頭上的髒污與障礙偵測
 backend = "sim"          # sim：模擬偵測（遠距會誤判）；yolo：載入權重（需要實際影像）
 weights = "weights/dirt_yolov8n.pt"
 near_accuracy = 0.98
 far_accuracy = 0.85
+visual_obstacles = false # true：改由鏡頭視覺偵測障礙物與電線（不直接讀真實障礙）
 
 # 機隊：順序 = 路權高低，依序停在充電站 1~5 號位
 [[robots]]

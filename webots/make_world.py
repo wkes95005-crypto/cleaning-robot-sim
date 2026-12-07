@@ -1,22 +1,19 @@
-"""Generate the Webots supermarket world from the same grid map the 2D simulator uses.
+"""Generate the Webots supermarket worlds from the same grid map the 2D simulator uses.
 
-    python3 webots/make_world.py   ->  webots/worlds/supermarket.wbt
-
-Keeping the layout in sim/world.py as the single source means the 2D sim, Webots and (later) a
-Gazebo .sdf export all describe the same floor.
+    python3 webots/make_world.py   ->  webots/worlds/{supermarket,supermarket_console,dirt_dataset}.wbt
 """
 import os
 
 from layout import ROOT, cell_to_xy, dirt_node, obstacle_node
-from sim.world import CELL_M, DOCKS, H, W, World, ZONES, load_default_scenario, rect_cells
+from sim.world import CELL_M, DOCKS, H, W, World, ZONES, load_default_scenario
 
 WORLDS = os.path.join(ROOT, "webots", "worlds")
 
-FLEET = [  # id, controller, colour (same ids and dock order as the 2D sim)
-    ("A1", "cleaner", "0.95 0.79 0.30"),
-    ("M1", "cleaner", "0.31 0.55 1.0"),
-    ("S1", "cleaner", "0.24 0.81 0.56"),
-    ("S2", "cleaner", "0.24 0.81 0.56"),
+FLEET = [  # id, controller, colour, hasArm
+    ("A1", "cleaner", "0.95 0.79 0.30", True),
+    ("M1", "cleaner", "0.31 0.55 1.0", False),
+    ("S1", "cleaner", "0.24 0.81 0.56", False),
+    ("S2", "cleaner", "0.24 0.81 0.56", False),
 ]
 ZONE_TINT = {"生鮮區": "0.55 0.68 0.5", "冷凍區": "0.6 0.7 0.78", "倉儲區": "0.62 0.58 0.52",
              "貨架A區": "0.72 0.68 0.6", "貨架B區": "0.72 0.68 0.6", "促銷區": "0.78 0.64 0.55",
@@ -33,7 +30,7 @@ def wall_kind(c, zone_of):
     return {"生鮮區": "produce", "冷凍區": "freezer", "收銀區": "checkout"}.get(zone_of(c), "display")
 
 
-STYLE = {  # height (m), colour
+STYLE = {
     "wall": (1.2, "0.82 0.82 0.8"),
     "shelf": (1.8, "0.55 0.38 0.24"),
     "produce": (0.85, "0.4 0.6 0.3"),
@@ -51,7 +48,6 @@ def box(name, x, y, z, sx, sy, sz, color, solid=True):
 
 
 def runs(cells):
-    """Merge cells into horizontal runs so the world has a few hundred boxes, not thousands."""
     out = []
     for y in sorted({c[1] for c in cells}):
         xs = sorted(c[0] for c in cells if c[1] == y)
@@ -65,11 +61,6 @@ def runs(cells):
 
 
 def build(console, dataset=False):
-    """dataset=True: an empty store plus one camera rig running `dataset_maker`, which scatters random
-    dirt and records labelled images for YOLO.
-    console=False: each robot runs its own `cleaner` controller (phase 1).
-    console=True: the FLEET supervisor runs the console and drives the robots; each robot only runs
-    `camera_feed`, which publishes its camera to the dashboard."""
     world = World()
     load_default_scenario(world)
     parts = ['#VRML_SIM R2025b utf8\n',
@@ -109,14 +100,16 @@ def build(console, dataset=False):
 
     if dataset:
         parts.append('DEF RIG CleaningRobot { translation 0 0 0 name "rig" controller "dataset_maker" }\n')
-    for (rid, ctrl, color), dock in zip([] if dataset else FLEET, DOCKS):
+    for (rid, ctrl, color, has_arm), dock in zip([] if dataset else FLEET, DOCKS):
         x, y = cell_to_xy(dock)
         ctrl = "camera_feed" if console else ctrl
+        arm_str = " hasArm TRUE" if has_arm else ""
         parts.append(f'DEF {rid} CleaningRobot {{ translation {x:.3f} {y:.3f} 0 rotation 0 0 1 1.5708 '
-                     f'name "{rid}" controller "{ctrl}" controllerArgs [ "{rid}" ] color {color} }}\n')
+                     f'name "{rid}" controller "{ctrl}" controllerArgs [ "{rid}" ] color {color}{arm_str} }}\n')
     if console:
         parts.append('DEF FLEET Robot { name "fleet console" controller "fleet_bridge" supervisor TRUE '
-                     'children [ Receiver { name "lidar receiver" channel 7 } ] }\n')
+                     'children [ Receiver { name "lidar receiver" channel 7 } '
+                     'Emitter { name "cmd emitter" channel 8 } ] }\n')
 
     out = os.path.join(WORLDS, "dirt_dataset.wbt" if dataset else
                        "supermarket_console.wbt" if console else "supermarket.wbt")

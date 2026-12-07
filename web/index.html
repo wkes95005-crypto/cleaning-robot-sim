@@ -14,54 +14,113 @@
     <span id="backends"></span>
   </div>
   <div class="controls">
+    <label>場地 <select id="layout-select"></select></label>
     <button id="btn-pause">暫停</button>
     <button id="btn-step" title="暫停時前進一步">單步</button>
     <label>速度 <input id="speed" type="range" min="1" max="30" value="6"><span id="speed-val">6</span> tick/s</label>
     <button id="btn-reset">重置情境</button>
     <button id="btn-remap" title="清空地圖，讓機器人重新探索建圖">重新建圖</button>
-    <label class="toggle" title="營業中依區域隨機出現垃圾、打翻、掉落紙箱或推車（建圖期間暫停）"><input type="checkbox" id="events-on">隨機事件</label>
+    <label class="toggle" title="營業中依區域隨機出現垃圾、打翻、掉落紙箱或推車"><input type="checkbox" id="events-on">隨機事件</label>
     <button id="btn-event" title="馬上隨機產生一件垃圾或障礙物">產生一件</button>
+    <label class="toggle" title="開啟動態顧客與店員模擬（逛貨架、收銀排隊、社交安全避讓）"><input type="checkbox" id="people-on">顧客模擬</label>
+    <label class="toggle" title="用瀏覽器語音合成唸出各機器人的回覆"><input type="checkbox" id="tts-on">語音播報</label>
   </div>
 </header>
 
 <main>
   <section class="map-col">
     <div class="map-status" id="map-status" hidden></div>
+    <div class="replay-bar" id="replay-bar">
+      <button id="btn-replay-mode" title="切換即時模擬與時間軸回放">⏪ 回放時間軸</button>
+      <button id="btn-replay-play" hidden>▶ 播放</button>
+      <input id="replay-slider" type="range" min="0" max="0" value="0" disabled>
+      <span id="replay-info">錄製中（0 幀）</span>
+      <button id="btn-export-replay" title="匯出回放 JSON">匯出回放</button>
+      <button id="btn-import-replay" title="載入回放 JSON">載入回放</button>
+      <input id="replay-file" type="file" accept=".json" hidden>
+      <button id="btn-export-csv" title="匯出遙測與 KPI 報表 CSV">匯出 CSV</button>
+    </div>
     <div class="map-wrap">
       <canvas id="map"></canvas>
       <form class="zone-form" id="zone-form" hidden>
         <span id="zone-form-rect"></span>
         <input id="zone-name" list="zone-names" placeholder="區域名稱" autocomplete="off">
         <datalist id="zone-names"></datalist>
-        <button class="primary" type="submit">標註</button>
+        <button class="primary" type="submit" id="zone-submit">標註</button>
         <button type="button" id="zone-cancel">取消</button>
         <span class="zone-msg" id="zone-msg"></span>
       </form>
     </div>
     <div class="toolbar">
-      <span class="label">點地圖放置：</span>
-      <label><input type="radio" name="tool" value="none" checked>不放置</label>
+      <span class="label">工具：</span>
+      <label><input type="radio" name="tool" value="none" checked>選取</label>
       <label><input type="radio" name="tool" value="dirt:dry"><i class="sw dry"></i>乾垃圾</label>
       <label><input type="radio" name="tool" value="dirt:wet"><i class="sw wet"></i>液體</label>
       <label><input type="radio" name="tool" value="dirt:mixed"><i class="sw mixed"></i>混合髒污</label>
       <label><input type="radio" name="tool" value="obstacle:box"><i class="sw box"></i>紙箱</label>
       <label><input type="radio" name="tool" value="obstacle:cart"><i class="sw cart"></i>推車</label>
-      <label><input type="radio" name="tool" value="obstacle:cable"><i class="sw cable"></i>電線（不可移動）</label>
-      <label class="toggle" title="機器人前方鏡頭的視野（約 69°、4 m，會被貨架與障礙物擋住）；緊鄰的一圈由近距離感測器負責"><input type="checkbox" id="show-view" checked>鏡頭視野</label>
-      <label class="toggle"><input type="checkbox" id="show-lidar" checked>光達射線</label>
-      <label><input type="checkbox" id="show-truth" checked>顯示尚未被發現的物件</label>
+      <label><input type="radio" name="tool" value="obstacle:cable"><i class="sw cable"></i>電線</label>
+      <label><input type="radio" name="tool" value="person:shopper"><i class="sw person"></i>顧客</label>
+      <label><input type="radio" name="tool" value="wall:add"><i class="sw wall"></i>畫牆</label>
+      <label><input type="radio" name="tool" value="wall:del">拆牆</label>
+      <label><input type="radio" name="tool" value="draw:zone">框新區域</label>
+      <label><input type="radio" name="tool" value="draw:nogo">框臨時禁區</label>
+      <button id="btn-save-layout" class="mini" title="將目前編輯的牆面與區域另存成新佈局 JSON">另存場地</button>
+    </div>
+    <div class="toolbar layers">
+      <span class="label">圖層與策略：</span>
+      <label><input type="checkbox" id="show-view" checked>鏡頭視野</label>
+      <label><input type="checkbox" id="show-lidar" checked>光達射線</label>
+      <label><input type="checkbox" id="show-heatmap">髒污熱力圖</label>
+      <label><input type="checkbox" id="show-truth" checked>顯示尚未發現物件</label>
+      <label class="pol">巡邏
+        <select id="pol-patrol">
+          <option value="adaptive">UCB 熱區自適應</option>
+          <option value="round_robin">固定輪詢</option>
+        </select>
+      </label>
+      <label class="pol">派工
+        <select id="pol-dispatch">
+          <option value="smart">智慧實際路程</option>
+          <option value="manhattan">曼哈頓距離</option>
+        </select>
+      </label>
+      <label class="pol">避碰
+        <select id="pol-path">
+          <option value="whca">WHCA* 時空協同</option>
+          <option value="reactive">單步反應繞道</option>
+        </select>
+      </label>
+      <label class="pol" title="模擬無線掉包率，測試通訊容錯">掉包
+        <select id="pol-drop">
+          <option value="0">0%</option>
+          <option value="0.1">10%</option>
+          <option value="0.25">25%</option>
+        </select>
+      </label>
     </div>
     <div class="legend">
       <span><i class="dot sweeper"></i>掃地機 S1/S2</span>
       <span><i class="dot mopper"></i>拖地機 M1</span>
       <span><i class="dot arm"></i>障礙排除機 A1</span>
-      <span><i class="sq nogo"></i>禁區（已知障礙）</span>
-      <span><i class="sq buffer"></i>避讓範圍</span>
-      <span><i class="sq faint"></i>半透明＝真實存在但中控台還不知道</span>
+      <span><i class="dot person"></i>顧客／店員</span>
+      <span><i class="sq nogo"></i>禁區</span>
+      <span><i class="sq buffer"></i>避讓緩衝</span>
+      <span><i class="sq wetfloor"></i>拖後乾燥中</span>
+      <span><i class="sq faint"></i>半透明＝尚未發現</span>
       <span><i class="sq unknown"></i>未探索</span>
       <span><i class="sq frontier"></i>探索邊界</span>
     </div>
     <div class="stats" id="stats"></div>
+    <div class="nogo-pills" id="nogo-pills"></div>
+
+    <div class="panel analytics-panel">
+      <div class="analytics-head">
+        <h2>即時 KPI 與趨勢分析</h2>
+        <div class="kpi-strip" id="kpi-strip"></div>
+      </div>
+      <canvas id="chart-telemetry" width="760" height="120"></canvas>
+    </div>
   </section>
 
   <section class="side-col">
@@ -77,7 +136,7 @@
       <label class="cam-opt"><input type="checkbox" id="cam-thumbs-on" checked> 同時顯示其他機器人縮圖（每秒 1 張）</label>
     </div>
     <div class="panel">
-      <h2>對機器人說話 <small>（按鈕或數字鍵 1–4 切換；也可以直接點地圖上的機器人）</small></h2>
+      <h2>對機器人說話 <small>（按鈕或數字鍵 1–4 切換；支援狀態查詢、預約排程與多輪對話）</small></h2>
       <div class="talk-tabs" id="talk-tabs"></div>
       <div class="chat" id="chat"></div>
       <div class="cmd-row">
@@ -88,11 +147,12 @@
       <div class="presets" id="presets"></div>
     </div>
     <div class="panel">
-      <h2>機器人狀態</h2>
+      <h2>機器人狀態與故障注入</h2>
       <div id="robots"></div>
     </div>
     <div class="panel grow">
       <h2>任務黑板 <small id="task-count"></small></h2>
+      <div id="scheduled-box"></div>
       <div id="tasks"></div>
     </div>
   </section>

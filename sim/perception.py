@@ -1,8 +1,9 @@
-"""Dirt detectors carried on each robot's camera.
+"""Dirt and obstacle detectors carried on each robot's camera.
 
 The 2D sim has no rendered camera images, so `SimDetector` stands in for a trained model: it reads
-the dirt really in view and mislabels some of it, more often from far away, the way a small YOLO
-model does. Swap in `YoloDetector` once there are real (or Gazebo / Webots) frames to run it on.
+the dirt (and optionally obstacles) really in view and mislabels some of it, more often from far
+away, the way a small YOLO model does. In Webots, `yolo_detections` projects 2D YOLO bounding boxes
+for both dirt (dry/wet/mixed) and obstacles (box/cart/pallet/cable) onto map cells.
 """
 from __future__ import annotations
 
@@ -13,6 +14,8 @@ from dataclasses import dataclass
 from .pathfinding import chebyshev
 
 LABELS = ("dry", "wet", "mixed")
+OBSTACLE_LABELS = ("box", "cart", "pallet", "cable")
+ALL_LABELS = LABELS + OBSTACLE_LABELS
 
 
 @dataclass
@@ -21,6 +24,7 @@ class Detection:
     label: str
     confidence: float
     near: bool  # seen from at most one cell away, i.e. a close, reliable look
+    category: str = "dirt"  # "dirt" | "obstacle"
 
 
 class SimDetector:
@@ -37,16 +41,31 @@ class SimDetector:
             rng = random.Random(hash((self.seed, d.cell, LABELS.index(d.kind), near)))
             correct = rng.random() < (self.near_accuracy if near else self.far_accuracy)
             if correct:
-                out.append(Detection(d.cell, d.kind, round(rng.uniform(0.82, 0.99), 2), near))
+                out.append(Detection(d.cell, d.kind, round(rng.uniform(0.82, 0.99), 2), near, "dirt"))
             else:
                 wrong = rng.choice([k for k in LABELS if k != d.kind])
-                out.append(Detection(d.cell, wrong, round(rng.uniform(0.45, 0.7), 2), near))
+                out.append(Detection(d.cell, wrong, round(rng.uniform(0.45, 0.7), 2), near, "dirt"))
+        return out
+
+    def detect_obstacles(self, robot_cell, obstacles_in_view):
+        """Simulated visual obstacle detection (cables on the floor are harder to spot from afar)."""
+        out = []
+        for o in obstacles_in_view:
+            if o.cell is None:
+                continue
+            dist = chebyshev(robot_cell, o.cell)
+            near = dist <= 2
+            if o.kind == "cable" and dist > 5:
+                continue  # thin dark cable on floor only becomes visible closer up
+            rng = random.Random(hash((self.seed, "obs", o.id, o.cell, near)))
+            acc = 0.99 if near else (0.78 if o.kind == "cable" else 0.92)
+            if rng.random() < acc:
+                out.append(Detection(o.cell, o.kind, round(rng.uniform(0.80, 0.98), 2), near, "obstacle"))
         return out
 
 
 # Front camera of the Webots robot (CleaningRobot.proto): where it sits on the robot and how it looks.
 CAMERA = {"x": 0.165, "z": 0.12, "pitch": 0.22, "fov": 1.2}
-
 
 # What a robot's camera can see on the 2D grid, matched to the Webots camera: a fan straight ahead
 # (the camera's horizontal field of view) out to the distance YOLO detections are trusted from, blocked
@@ -109,30 +128,38 @@ def pixel_to_floor(u, v, width, height, pose, cam=CAMERA):
     return x + px * math.cos(yaw) - py * math.sin(yaw), y + px * math.sin(yaw) + py * math.cos(yaw), math.hypot(px, py)
 
 
-def yolo_detections(det, to_cell, max_dist=4.0, near_dist=1.0, min_conf=0.5):
+def yolo_detections(det, to_cell, max_dist=4.0, near_dist=1.0, min_conf=0.5, include_obstacles=False):
     """YOLO output for one frame (boxes + the pose it was taken from) -> Detections on map cells.
 
-    Dirt lies flat on the floor, so the centre of its box is a point on the floor: project it. Several
-    boxes on one cell keep the most confident; boxes further than `max_dist` are too rough to place, and
-    ones below `min_conf` are left on screen only (in tests almost all false alarms scored 0.35-0.45)."""
+    Flat floor targets (dirt, cables) project the box centre onto the floor; tall obstacles (box,
+    cart, pallet) project the bottom centre of the box (where the object touches the floor).
+    """
     pose = det.get("pose")
     if not pose:
         return []
     w, h = det["size"]
-    best = {}
+    best = {}  # (category, cell) -> Detection
+    allowed = ALL_LABELS if include_obstacles else LABELS
     for b in det["boxes"]:
+        cls = b["cls"]
+        if b["conf"] < min_conf or cls not in allowed:
+            continue
         x1, y1, x2, y2 = b["xyxy"]
-        hit = pixel_to_floor((x1 + x2) / 2, (y1 + y2) / 2, w, h, (pose["x"], pose["y"], pose["yaw"]))
-        if b["conf"] < min_conf or not hit or hit[2] > max_dist or b["cls"] not in LABELS:
+        cat = "obstacle" if cls in OBSTACLE_LABELS else "dirt"
+        # Tall obstacles touch the floor at their bottom edge (y2); flat dirt/cable at their centre
+        v_ground = y2 if (cat == "obstacle" and cls not in LOW_KINDS) else (y1 + y2) / 2
+        hit = pixel_to_floor((x1 + x2) / 2, v_ground, w, h, (pose["x"], pose["y"], pose["yaw"]))
+        if not hit or hit[2] > max_dist:
             continue
         cell = to_cell(hit[0], hit[1])
-        if cell not in best or b["conf"] > best[cell].confidence:
-            best[cell] = Detection(cell, b["cls"], b["conf"], hit[2] <= near_dist)
+        key = (cat, cell)
+        if key not in best or b["conf"] > best[key].confidence:
+            best[key] = Detection(cell, cls, b["conf"], hit[2] <= near_dist, cat)
     return list(best.values())
 
 
 class YoloDetector:
-    """Ultralytics YOLO weights trained on dry / wet / mixed dirt. Needs camera frames, not grid cells."""
+    """Ultralytics YOLO weights trained on dry / wet / mixed dirt (+ optional obstacle classes)."""
 
     def __init__(self, weights):
         from ultralytics import YOLO  # optional dependency

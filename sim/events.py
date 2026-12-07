@@ -1,4 +1,5 @@
-"""Random events: litter, spills and things left in the aisles appear while the store is open.
+"""Random events: litter, spills and things left in the aisles appear while the store is open,
+plus slow liquid spreading for unattended wet spills.
 
 This is ground truth (the world), not something the console knows: robots still have to see the new
 dirt or obstacle with their own camera and lidar before anyone is sent to deal with it.
@@ -12,7 +13,7 @@ from __future__ import annotations
 import random
 
 from .pathfinding import neighbors4
-from .world import DIRT_KINDS, OBSTACLE_KINDS, ZONES
+from .world import DIRT_KINDS, OBSTACLE_KINDS
 
 # zone -> (how busy it is, [(weight, "dirt" | "obstacle", kind, what happened)])
 PROFILE = {
@@ -40,17 +41,49 @@ class RandomEvents:
         self.max_obstacles = int(cfg.get("max_obstacles", 6))
         self.rng = random.Random(f"{sim.seed}-events")
         self.count = 0
+        self.spread_count = 0
 
     def step(self):
-        if not self.enabled or self.sim.console.phase == "exploring":  # the survey runs in an empty store
+        if self.sim.console.phase == "exploring":  # the survey runs in an empty store
+            return
+        if self.sim.physics.get("liquid_spread", False):
+            self._maybe_spread_liquid()
+        if not self.enabled:
             return
         if self.rng.random() < 1 / self.mean_ticks:
             self.fire()
 
+    def _maybe_spread_liquid(self):
+        interval = int(self.sim.physics.get("spread_interval_ticks", 140))
+        if self.sim.tick % 20 != 0 or not self._dirt_room():
+            return
+        w = self.sim.world
+        candidates = [d for d in w.dirt.values()
+                      if d.kind in ("wet", "mixed") and self.sim.tick - d.created >= interval]
+        if not candidates:
+            return
+        for d in candidates:
+            if not self._dirt_room():
+                break
+            if self.rng.random() > 0.12:
+                continue
+            around = [n for n in neighbors4(d.cell) if self._free(n)]
+            if not around:
+                continue
+            nxt = self.rng.choice(around)
+            if w.add_dirt(nxt, "wet", tick=self.sim.tick):
+                d.created = self.sim.tick  # reset timer so one puddle doesn't explode
+                self.spread_count += 1
+                self._note(f"{w.zone_of(nxt)}未清理液體擴散至 {nxt}")
+                break
+
     def fire(self):
         """Try a few times to make one thing happen somewhere it can. Returns a description or None."""
+        active_zones = [z for z in PROFILE if z in self.sim.world.zones]
+        if not active_zones:
+            return None
         for _ in range(20):
-            zone = self.rng.choices(list(PROFILE), weights=[p[0] for p in PROFILE.values()])[0]
+            zone = self.rng.choices(active_zones, weights=[PROFILE[z][0] for z in active_zones])[0]
             options = PROFILE[zone][1]
             _, what, kind, story = self.rng.choices(options, weights=[o[0] for o in options])[0]
             cell = self._pick_cell(zone, what)
@@ -61,7 +94,7 @@ class RandomEvents:
                 self.count += 1
                 return self._note(f"{zone}出現{story}（{DIRT_KINDS[kind]}，{len(cells)} 格）")
             if what == "obstacle" and self._obstacle_room() and self._keeps_store_open(cell):
-                self.sim.world.add_obstacle(cell, kind)
+                self.sim.world.add_obstacle(cell, kind, tick=self.sim.tick)
                 self.count += 1
                 return self._note(f"{zone}出現{story}（{OBSTACLE_KINDS[kind]}）")
         return None
@@ -79,14 +112,16 @@ class RandomEvents:
         return sum(1 for o in w.obstacles.values() if o.cell and not o.stored) < self.max_obstacles
 
     def _free(self, c):
-        """Open floor with nothing on it, away from the robots, docks and the storage drop-off."""
+        """Open floor with nothing on it, away from the robots, people, docks and the storage drop-off."""
         w, sim = self.sim.world, self.sim
         if w.blocked(c) or c in w.dirt or c in w.docks or c in w.drop_cells:
+            return False
+        if c in sim.people.cells():
             return False
         return all(abs(c[0] - r.pos[0]) > 1 or abs(c[1] - r.pos[1]) > 1 for r in sim.robots)
 
     def _pick_cell(self, zone, what):
-        x0, y0, x1, y1 = ZONES[zone][0]
+        x0, y0, x1, y1 = self.sim.world.zones[zone][0]
         cells = [(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)
                  if self.sim.world.zone_of((x, y)) == zone and self._free((x, y))]
         if what == "obstacle":  # don't drop a box right next to another one
@@ -104,7 +139,7 @@ class RandomEvents:
                     break
                 cells.append(self.rng.choice(around))
         for c in cells:
-            self.sim.world.add_dirt(c, kind)
+            self.sim.world.add_dirt(c, kind, tick=self.sim.tick)
         return cells
 
     def _keeps_store_open(self, cell):

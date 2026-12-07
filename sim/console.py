@@ -1,13 +1,16 @@
 """Central console (中控台), running on the laptop.
 
-It owns the shared map (dirt and obstacles the robots have reported) and the task board, sends voice
-commands to the LLM planner, and dispatches tasks to robots over the bus. Robots never receive
-motor commands from here, only tasks.
+It owns the shared map (dirt, obstacles, custom zones, temporary no-go areas, learned dirt heatmap)
+and the task board, sends voice commands (with multi-turn context) to the LLM planner, dispatches
+tasks using real-path / urgency / energy-aware costing and adaptive hotspot patrol, monitors robot
+heartbeats for fault recovery, and collects MTTD/MTTR KPI telemetry.
 """
 from __future__ import annotations
 
 import itertools
 import json
+import math
+import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -15,22 +18,29 @@ from dataclasses import dataclass, field
 from .mapping import OccupancyMap, bfs_distances
 from .pathfinding import chebyshev, neighbors8
 from .robots import ROLE_LABEL
-from .world import CELL_M, DIRT_KINDS, OBSTACLE_KINDS, PATROL_ZONES, ZONES, coverage_waypoints, rect_cells, resolve_zone
+from .world import (
+    CELL_M, DIRT_KINDS, OBSTACLE_KINDS, ZONES,
+    coverage_waypoints, rect_cells, resolve_zone,
+)
 
 LOW_BATTERY = 20     # send home to charge below this
 READY_BATTERY = 30   # don't hand out new work below this
 LOW_WATER = 10
+HIGH_DUSTBIN = 90    # send sweeper home to empty dustbin at/above this
+READY_DUSTBIN = 80
 CHECKED_CLEAN_TICKS = 600  # after a close look found no dirt, ignore far-away reports there for 5 minutes
 EXPLORE_LIMIT = 2400  # ticks (20 minutes): stop exploring even if some frontier is never reached
+HEARTBEAT_TIMEOUT = 15  # ticks without status -> robot considered offline
 MODE_LABEL = {"sweep": "掃地", "mop": "拖地", "sweep_then_mop": "先掃後拖"}
+SLIP_HAZARD_ZONES = {"入口", "收銀區", "生鮮區"}
 
 
 @dataclass
 class Task:
     id: str
-    kind: str        # sweep | mop | patrol | clear
+    kind: str        # sweep | mop | patrol | clear | explore
     role: str        # which robot type can do it
-    priority: int    # 3 requested obstacle removal, 2 voice command / found obstacle, 1 spot clean, 0 patrol
+    priority: int    # 3 requested obstacle removal / urgent, 2 voice command / found obstacle, 1 spot clean, 0 patrol
     title: str = ""
     waypoints: list = field(default_factory=list)
     zone: str | None = None          # set for zone tasks: they cover every dirt cell in the zone
@@ -77,9 +87,14 @@ def nearest_first(start, cells):
 
 
 class Console:
-    def __init__(self, sim, planner):
+    def __init__(self, sim, planner, dispatch_cfg=None):
+        dcfg = dispatch_cfg or {}
         self.sim = sim
         self.planner = planner
+        self.dispatch_policy = dcfg.get("cost_policy", "smart")       # smart | manhattan
+        self.patrol_policy = dcfg.get("patrol_policy", "adaptive")    # adaptive | round_robin
+        self.crowd_avoid = bool(dcfg.get("crowd_avoid", True))
+
         self.tasks = {}
         self._ids = itertools.count(1)
         self.known_dirt = {}        # cell -> {"label", "conf"}
@@ -87,23 +102,45 @@ class Console:
         self.no_go_core = set()     # obstacle cells: nobody drives through
         self.no_go_buffer = set()   # around hazards (e.g. cables): cleaning robots strongly avoid
         self.avoid_kinds = {"cable"}
+        self.forbidden_zones = {}   # name -> rect (temporary construction/safety cordons)
+        self.custom_no_go = set()   # cells inside any forbidden_zones
+        self.custom_zones = set()   # user-defined extra zone names beyond layout defaults
+
         self.status = {}
-        self.log = deque(maxlen=400)
+        self.last_seen = {}         # rid -> tick of last status received
+        self.faulted = {}           # rid -> reason ("offline" | "stuck" | "sensor" | ...)
+        self.log = deque(maxlen=500)
         self.unreachable = {}       # cell -> tick before which it is not retried
         self.held = set()           # robots told to stop / go home; they get no work until told again
         self.chat = deque(maxlen=300)  # per-robot conversation shown on the dashboard
+        self.dialog_pending = {}    # rid -> pending clarification dict from previous turn
+        self.scheduled = []         # delayed voice commands waiting for due_tick
+        self._sched_ids = itertools.count(1)
+
         self.auto_patrol = True
         self._patrol_next = 0
         self._sent = {}             # (robot, topic) -> tick, to avoid repeating dock / park orders
         self._last_yield = {}
         self._pool = ThreadPoolExecutor(max_workers=1)
-        self._plans = []            # (future, robot id, zone) while the LLM is thinking
+        self._plans = []            # (future, robot id, zone, cell) while the LLM is thinking
         self.drop_reserved = set()
-        self.stats = {"cleaned": 0, "obstacles_cleared": 0, "commands": 0}
-        # shared map: by default the finished survey (walls known, every zone labelled);
-        # Simulation calls start_mapping() / load_map() when [mapping] is on
+        self.stats = {"cleaned": 0, "obstacles_cleared": 0, "commands": 0, "fault_recoveries": 0}
+
+        # Learned dirt heatmap & adaptive patrol stats
+        self.heatmap = {}           # cell -> int sighting count
+        self.zone_dirt_hits = {}    # zone -> int dirt cells discovered
+        self.zone_patrol_visits = {}  # zone -> int patrols started
+        self.zone_last_patrol = {}  # zone -> last tick patrolled
+        self.total_patrols = 0
+
+        # KPI tracking (MTTD, MTTR, telemetry history for dashboard charts)
+        self.mttd_samples = []      # detection delay in ticks
+        self.mttr_samples = []      # resolution (clean) delay in ticks
+        self.telemetry = deque(maxlen=300)
+
+        # Shared map: default finished survey from the active world layout
         self.map = OccupancyMap.from_world(sim.world)
-        self.zones = {name: rect for name, (rect, _) in ZONES.items()}  # labelled zones: name -> rect
+        self.zones = {name: rect for name, (rect, _) in sim.world.zones.items()}
         self.pending_zones = []     # zones an operator still has to draw on the finished map
         self.phase = "given"        # given | exploring | done
         self.map_file = None
@@ -111,7 +148,7 @@ class Console:
         self._explore_start = 0
         self._no_frontier = 0
         self._milestone = 0
-        self.closure = 0.0  # share of the known floor's edge that is wall (1.0 = nothing left to explore)
+        self.closure = 0.0
         self.frontier_cells = []
         self.manual_zones = []
         self.checked_clean = {}     # cell -> tick until which far-away dirt reports there are ignored
@@ -140,7 +177,9 @@ class Console:
     def zone_of(self, c):
         if self._zone_map is None:
             self._zone_map = {}
-            for name in [n for n in ZONES if n in self.zones] + [n for n in self.zones if n not in ZONES]:
+            base = list(self.sim.world.zones)
+            ordered = [n for n in base if n in self.zones] + [n for n in self.zones if n not in base]
+            for name in ordered:
                 for cell in rect_cells(*self.zones[name]):
                     self._zone_map.setdefault(cell, name)
         return self._zone_map.get(tuple(c), "通道")
@@ -168,25 +207,45 @@ class Console:
         if self.phase == "exploring":
             self._explore()
         self._collect_plans()
+        self._process_scheduled()
+        self._check_heartbeats()
         self._check_energy()
         if self.phase != "exploring":
             if self.tick % 5 == 0:
                 self._reconcile()
             self._dispatch()
         self._park_idle()
+        if self.tick % 4 == 0:
+            self._record_telemetry()
+
+    def _record_telemetry(self):
+        avg_bat = sum(r.battery for r in self.sim.robots) / max(1, len(self.sim.robots))
+        self.telemetry.append({
+            "t": round(self.tick * 0.5, 1),
+            "dirt_left": len(self.sim.world.dirt),
+            "dirt_known": len(self.known_dirt),
+            "cleaned": self.stats["cleaned"],
+            "avg_battery": round(avg_bat, 1),
+            "people": len(self.sim.people.people),
+        })
 
     # ------------------------------------------------------------------ messages from robots
     def _on_status(self, rid, **st):
         self.status[rid] = st
+        self.last_seen[rid] = self.tick
+        fault = st.get("fault")
+        if fault in ("stuck", "offline"):
+            if rid not in self.faulted:
+                self._mark_faulted(rid, fault)
+        elif rid in self.faulted and fault is None:
+            old = self.faulted.pop(rid)
+            self._log("fault", f"{rid} 故障（{old}）已排除，恢復上線")
         if self.phase != "given":
             self.map.mark_free([tuple(st["pos"])])  # where a robot stands is floor
 
     def _on_scan(self, rid, free, hits):
         hits = [tuple(h) for h in hits]
         if self.phase != "exploring":
-            # The survey is done: the static map only opens up (a box moved away shows as floor again);
-            # new objects are the camera's job (no-go areas). Otherwise lidar noise at walls would keep
-            # punching grey holes into floor that the survey already settled.
             hits = [h for h in hits if not self.map.is_free(h)]
         self.map.update(map(tuple, free), hits)
 
@@ -195,7 +254,15 @@ class Console:
         self.chat.append({"tick": self.tick, "robot": rid, "from": "user", "text": text})
         self._log("voice", f"{rid} 麥克風收音，機上 ASR 轉文字：「{text}」（位置：{zone}）")
         role = self.sim.robot(rid).role
-        context = {"robot_zone": zone, "heard_by": rid, "heard_by_role": ROLE_LABEL[role]}
+        history = [m for m in self.chat if m["robot"] == rid][-6:]
+        context = {
+            "robot_zone": zone,
+            "heard_by": rid,
+            "heard_by_role": ROLE_LABEL[role],
+            "zones": list(self.zones),
+            "pending_clarify": self.dialog_pending.get(rid),
+            "history": history,
+        }
         if self.planner.synchronous:
             self._apply_plan(self.planner.plan(text, context), rid, zone, tuple(cell))
         else:
@@ -206,20 +273,28 @@ class Console:
     def _on_dirt_detected(self, rid, cell, label, conf, near):
         cell = tuple(cell)
         if not self.sim.world.in_bounds(cell) or self.map.is_occupied(cell):
-            return  # projected off the map or onto a wall or shelf: a bad placement, not reachable dirt
+            return  # projected off the map or onto a wall or shelf
         if not near and self.tick < self.checked_clean.get(cell, -1):
-            return  # someone looked here up close and it was clean: don't chase far-away false alarms
+            return  # someone looked here up close and it was clean
         old = self.known_dirt.get(cell)
         if old and old["label"] == label:
             old["conf"] = max(old["conf"], conf)
             return
         if old and conf < old["conf"] and not (near and conf >= 0.8):
-            return  # only a more confident or a close, confident look overrides what we have
+            return
         self.known_dirt[cell] = {"label": label, "conf": conf}
         if old:
             self._log("vision", f"{rid} 近距離複判 {self._where(cell)}：{DIRT_KINDS[old['label']]} → "
                                 f"{DIRT_KINDS[label]}（信心 {conf:.2f}）")
         else:
+            # First time console discovers dirt here: update heatmap and MTTD
+            self.heatmap[cell] = self.heatmap.get(cell, 0) + 1
+            z = self.zone_of(cell)
+            self.zone_dirt_hits[z] = self.zone_dirt_hits.get(z, 0) + 1
+            truth = self.sim.world.dirt.get(cell)
+            if truth and truth.detected is None:
+                truth.detected = self.tick
+                self.mttd_samples.append(max(0, self.tick - truth.created))
             self._log("vision", f"{rid} 偵測到{DIRT_KINDS[label]} @ {self._where(cell)}（信心 {conf:.2f}）")
 
     def _on_no_dirt(self, rid, cells):
@@ -238,10 +313,13 @@ class Console:
             self.known_dirt[c] = {"label": "wet", "conf": 0.95}
         self._log("clean", f"{rid} 掃起碎片，留下 {len(cells)} 格液體殘留 → 轉給拖地機")
 
-    def _on_dirt_cleaned(self, rid, cells):
-        for c in map(tuple, cells):
+    def _on_dirt_cleaned(self, rid, cells, created=None):
+        created = created or []
+        for idx, c in enumerate(map(tuple, cells)):
             self.known_dirt.pop(c, None)
             self.stats["cleaned"] += 1
+            if idx < len(created):
+                self.mttr_samples.append(max(0, self.tick - created[idx]))
             for t in self.tasks.values():
                 t.cells.discard(c)
         self._log("clean", f"{rid} 清除 {len(cells)} 格（{self._where(cells[0])}）")
@@ -313,19 +391,63 @@ class Console:
 
     def _on_charged(self, rid):
         st = self.status.get(rid, {})
-        self._log("energy", f"{rid} 充電完成（電量 {st.get('battery', '?')}%），回到可派工狀態")
+        extra = f"、集塵盒 {st.get('dustbin', 0):.0f}%" if st.get("dustbin") is not None else ""
+        self._log("energy", f"{rid} 補給完成（電量 {st.get('battery', '?')}%{extra}），回到可派工狀態")
 
-    # ------------------------------------------------------------------ shared map
+    # ------------------------------------------------------------------ shared map & no-go
     def _refresh_no_go(self):
-        world = self.sim.world
         self.no_go_core = {tuple(o["cell"]) for o in self.known_obstacles.values()}
         buf = set()
         for o in self.known_obstacles.values():
             if o["kind"] in self.avoid_kinds and not o["stored"]:
                 buf |= {n for n in neighbors8(tuple(o["cell"])) if self.map.is_free(n)}
         self.no_go_buffer = buf - self.no_go_core
+        c_nogo = set()
+        for rect in self.forbidden_zones.values():
+            for c in rect_cells(*rect):
+                if self.map.is_free(c):
+                    c_nogo.add(c)
+        self.custom_no_go = c_nogo
 
-    # ------------------------------------------------------------------ planning
+    def add_forbidden_rect(self, name, rect):
+        x0, y0, x1, y1 = rect
+        self.forbidden_zones[name] = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        self._refresh_no_go()
+        self._log("obstacle", f"設定臨時禁區「{name}」{self.forbidden_zones[name]}，全體機器人自動繞避")
+        return True
+
+    def remove_forbidden_rect(self, name):
+        if name in self.forbidden_zones:
+            del self.forbidden_zones[name]
+            self._refresh_no_go()
+            self._log("obstacle", f"解除臨時禁區「{name}」")
+            return True
+        return False
+
+    # ------------------------------------------------------------------ fault & heartbeat watchdog
+    def _mark_faulted(self, rid, reason):
+        self.faulted[rid] = reason
+        label = {"offline": "通訊斷線逾時", "stuck": "底盤卡死異常", "sensor": "感測器異常"}.get(reason, reason)
+        t = self._release(rid)
+        if t and t.pinned == rid:
+            t.pinned = None  # allow another healthy robot to take over!
+        if t:
+            self.stats["fault_recoveries"] += 1
+            self._log("fault", f"{rid} 發生「{label}」，釋放任務 {t.id}（{t.title}）交由健康機器人接手")
+        else:
+            self._log("fault", f"{rid} 發生「{label}」，暫停派工直到排除")
+
+    def _check_heartbeats(self):
+        if self.tick < HEARTBEAT_TIMEOUT + 2:
+            return
+        for r in self.sim.robots:
+            last = self.last_seen.get(r.id)
+            if last is None:
+                continue
+            if self.tick - last > HEARTBEAT_TIMEOUT and r.id not in self.faulted:
+                self._mark_faulted(r.id, "offline")
+
+    # ------------------------------------------------------------------ planning & multi-turn dialog
     def _collect_plans(self):
         still = []
         for fut, rid, zone, cell in self._plans:
@@ -338,8 +460,24 @@ class Console:
                 still.append((fut, rid, zone, cell))
         self._plans = still
 
+    def _process_scheduled(self):
+        if not self.scheduled:
+            return
+        due, later = [], []
+        for item in self.scheduled:
+            if self.tick >= item["due_tick"]:
+                due.append(item)
+            else:
+                later.append(item)
+        self.scheduled = later
+        for item in due:
+            self._log("dispatch", f"預約任務 {item['id']} 時間到：開始執行 {item['zone']} {MODE_LABEL[item['mode']]}")
+            plan = {"steps": [{"action": "clean_zone", "zone": item["zone"], "mode": item["mode"]}],
+                    "parallel": False, "who": item["who"]}
+            self._apply_plan(plan, item["rid"], item["heard_zone"], item["heard_cell"])
+
     def _apply_plan(self, plan, rid, heard_zone, heard_cell=None):
-        """Turn a plan into tasks. Commands are addressed: work the hearing robot can do is pinned to it."""
+        """Turn a plan into tasks or status replies. Supports multi-turn clarification & scheduling."""
         note = plan.get("note")
         self._log("llm", f"{self.planner.name} → {json.dumps(plan['steps'], ensure_ascii=False)}"
                          + (f"（who={plan.get('who', 'self')}）" if plan.get("who") == "all" else "")
@@ -348,12 +486,69 @@ class Console:
             self._log("llm", "聽不懂這句指令，沒有產生任務")
             self._say(rid, "抱歉，我聽不懂這句指令，可以換個說法嗎？")
             return
+
+        # Clear any old pending clarification unless this plan asks a new one
+        if not any(s["action"] == "clarify" for s in plan["steps"]):
+            self.dialog_pending.pop(rid, None)
+
         pin = None if plan.get("who") == "all" else rid
         everyone = [r.id for r in self.sim.robots]
         replies, prev = [], []
+        pure_query_or_clarify = all(s["action"] in ("query_status", "clarify") for s in plan["steps"])
+
         for s in plan["steps"]:
             a = s["action"]
-            if a == "avoid":
+            if a == "clarify":
+                self.dialog_pending[rid] = s
+                replies.append(s.get("question") or "請問是指哪一個區域？")
+            elif a == "query_status":
+                replies.append(self._answer_query(s.get("topic", "summary"), s.get("zone")))
+            elif a == "cancel_task":
+                replies.append(self._cancel_tasks(s.get("zone"), pin))
+            elif a == "forbid_zone":
+                z = s.get("zone") or heard_zone
+                if z in self.zones:
+                    self.add_forbidden_rect(z, self.zones[z])
+                    replies.append(f"已將{z}設為臨時禁區，全體機器人會繞開")
+                else:
+                    replies.append("我不確定要把哪個區域設為禁區")
+            elif a == "unforbid_zone":
+                z = s.get("zone") or heard_zone
+                if z and self.remove_forbidden_rect(z):
+                    replies.append(f"已解除{z}的臨時禁區")
+                else:
+                    replies.append(f"{z or '該區'}目前沒有設定臨時禁區")
+            elif a == "schedule":
+                z = s.get("zone") or heard_zone
+                delay_s = int(s.get("delay_s", 30))
+                sid = f"S{next(self._sched_ids):02d}"
+                self.scheduled.append({
+                    "id": sid, "due_tick": self.tick + max(1, int(round(delay_s / 0.5))),
+                    "rid": rid, "zone": z, "mode": s.get("mode", "sweep_then_mop"),
+                    "who": plan.get("who", "self"), "heard_zone": heard_zone, "heard_cell": heard_cell,
+                })
+                label_t = f"{delay_s // 60} 分鐘" if delay_s >= 60 and delay_s % 60 == 0 else f"{delay_s} 秒"
+                self._log("dispatch", f"排程 {sid}：{label_t}後執行 {z} {MODE_LABEL[s.get('mode', 'sweep_then_mop')]}")
+                replies.append(f"已排程在 {label_t}後執行{z}{MODE_LABEL[s.get('mode', 'sweep_then_mop')]}")
+            elif a == "prioritize":
+                z = s.get("zone") or heard_zone
+                if z in self.zones:
+                    boosted = []
+                    for t in self.tasks.values():
+                        if t.status in ("pending", "assigned") and t.zone == z:
+                            t.priority = 3
+                            boosted.append(t.id)
+                    if boosted:
+                        self._log("dispatch", f"{z} 任務 {', '.join(boosted)} 提高為最優先")
+                        replies.append(f"已把{z}任務提升為最優先")
+                    else:
+                        ids, text = self._zone_clean(z, s.get("mode", "sweep_then_mop"), prev, pin, priority_boost=True)
+                        replies.append(f"立即優先處理：{text}")
+                        if ids and not plan.get("parallel"):
+                            prev = ids
+                else:
+                    replies.append("不確定要優先處理哪個區域")
+            elif a == "avoid":
                 kind = s.get("object")
                 if kind in OBSTACLE_KINDS:
                     self.avoid_kinds.add(kind)
@@ -380,7 +575,6 @@ class Console:
             else:
                 zone = s.get("zone") or heard_zone
                 if a == "clean_zone" and zone not in self.zones and not s.get("zone") and heard_cell:
-                    # "這邊" said in an aisle that belongs to no zone: clean the area around the robot
                     area = self._area_around(heard_cell)
                     if area:
                         if pin:
@@ -390,7 +584,7 @@ class Console:
                         if ids and not plan.get("parallel"):
                             prev = ids
                         continue
-                if zone in ZONES and zone not in self.zones:
+                if zone in self.sim.world.zones and zone not in self.zones:
                     self._log("llm", f"地圖上還沒有標註{zone}，略過這一步")
                     replies.append(f"但地圖上還沒有{zone}" + ("，要等建圖完成" if self.phase == "exploring"
                                                              else "，請先在地圖上標註"))
@@ -410,9 +604,82 @@ class Console:
                 replies.append(text)
                 if ids and not plan.get("parallel"):
                     prev = ids
+
         if self.phase == "exploring" and any(s["action"] in ("clean_zone", "clear_obstacles") for s in plan["steps"]):
             replies.append("地圖建好後就開始")
-        self._say(rid, "收到，" + "；".join(replies) + "。")
+        prefix = "" if pure_query_or_clarify else "收到，"
+        end = "" if (pure_query_or_clarify and replies and replies[-1].endswith("？")) else "。"
+        self._say(rid, prefix + "；".join(replies) + end)
+
+    def _answer_query(self, topic, zone=None):
+        if topic == "energy":
+            parts = []
+            for r in self.sim.robots:
+                info = f"{r.id} 電量{r.battery:.0f}%"
+                if r.water is not None:
+                    info += f"/水箱{r.water:.0f}%"
+                if r.dustbin is not None:
+                    info += f"/集塵盒{r.dustbin:.0f}%"
+                if r.id in self.faulted:
+                    info += f"（異常:{self.faulted[r.id]}）"
+                parts.append(info)
+            return "目前機隊能源狀態：" + "、".join(parts)
+        if topic == "dirt":
+            if zone:
+                n = sum(1 for c in self.known_dirt if self.zone_of(c) == zone)
+                return f"{zone}目前已知有 {n} 格髒污待清理" if n else f"{zone}目前沒有發現髒污"
+            by_z = {}
+            for c in self.known_dirt:
+                z = self.zone_of(c)
+                by_z[z] = by_z.get(z, 0) + 1
+            if not by_z:
+                return f"目前沒有已知待清理的髒污（累計已清 {self.stats['cleaned']} 格）"
+            top = sorted(by_z.items(), key=lambda p: -p[1])
+            desc = "、".join(f"{z}{n}格" for z, n in top[:5])
+            return f"目前已知待清髒污共 {len(self.known_dirt)} 格，集中在：{desc}"
+        if topic == "tasks":
+            active = [t for t in self.tasks.values() if t.status == "assigned"]
+            pending = [t for t in self.tasks.values() if t.status == "pending"]
+            if not active and not pending:
+                return "目前沒有進行中或排隊的任務"
+            desc = "、".join(f"{t.assignee}:{t.title}" for t in active[:4])
+            return f"進行中 {len(active)} 件（{desc}），排隊中 {len(pending)} 件"
+        if topic == "crowd":
+            if not self.sim.people.enabled:
+                return "目前尚未開啟顧客模擬，場上沒有行人"
+            by_z = self.sim.people.crowd_by_zone()
+            if not by_z:
+                return "目前賣場內沒有顧客"
+            top = sorted(by_z.items(), key=lambda p: -p[1])
+            return "目前場上共 " + str(len(self.sim.people.people)) + " 位顧客，分佈：" + "、".join(f"{z}{n}人" for z, n in top[:4])
+        # summary
+        mttd = self.kpi_summary()["mttd_s"]
+        mttr = self.kpi_summary()["mttr_s"]
+        m_str = f"，平均發現 {mttd:.1f} 秒／清除 {mttr:.1f} 秒" if mttr is not None else ""
+        return (f"累計已清 {self.stats['cleaned']} 格髒污、搬除 {self.stats['obstacles_cleared']} 件障礙，"
+                f"目前已知待清 {len(self.known_dirt)} 格{m_str}")
+
+    def _cancel_tasks(self, zone, pin):
+        cancelled = []
+        for t in self.tasks.values():
+            if t.status not in ("pending", "assigned") or t.kind == "explore":
+                continue
+            if zone and t.zone != zone:
+                continue
+            if not zone and pin and t.assignee != pin and t.pinned != pin:
+                continue
+            if t.kind == "clear" and t.assignee and self.status.get(t.assignee, {}).get("carrying"):
+                continue  # don't drop carried box mid-air
+            if t.assignee:
+                self._send(t.assignee, "cancel", task=t.id)
+            if t.kind == "clear" and t.drop:
+                self.drop_reserved.discard(t.drop)
+            t.status, t.assignee = "cancelled", None
+            cancelled.append(t.id)
+        if not cancelled:
+            return f"目前沒有可取消的{zone or ''}任務"
+        self._log("dispatch", f"已取消任務：{', '.join(cancelled)}")
+        return f"已取消{zone or ''}的 {len(cancelled)} 項任務（{', '.join(cancelled)}）"
 
     def _say(self, rid, text):
         self.chat.append({"tick": self.tick, "robot": rid, "from": "robot", "text": text})
@@ -437,14 +704,13 @@ class Console:
 
     def _area_around(self, cell, radius=2):
         """Floor cells within `radius` (Chebyshev) of a cell, for "clean here" outside any zone."""
-        world, (x0, y0) = self.sim.world, cell
+        x0, y0 = cell
         return [(x, y) for x in range(x0 - radius, x0 + radius + 1) for y in range(y0 - radius, y0 + radius + 1)
-                if self.map.is_free((x, y)) and (x, y) not in self.no_go_core]
+                if self.map.is_free((x, y)) and (x, y) not in self.no_go_core and (x, y) not in self.custom_no_go]
 
-    def _zone_clean(self, zone, mode, deps, pin=None, area=None):
+    def _zone_clean(self, zone, mode, deps, pin=None, area=None, priority_boost=False):
         """Clean a whole zone, or with `area` just those cells (then `zone` is only the label)."""
-        world = self.sim.world
-        cells = area or [c for c in self.zone_cells(zone) if c not in self.no_go_core]
+        cells = area or [c for c in self.zone_cells(zone) if c not in self.no_go_core and c not in self.custom_no_go]
         scope = {"zone": None, "cells": set(area)} if area else {"zone": zone}
         role = self.sim.robot(pin).role if pin else None
         n_sweepers = sum(r.role == "sweeper" for r in self.sim.robots)
@@ -466,14 +732,16 @@ class Console:
                 parts = [cells] if len(cells) < 60 or n_sweepers < 2 else self._split(cells, n_sweepers)
                 for i, part in enumerate(parts):
                     suffix = f"（第 {i + 1}/{len(parts)} 段）" if len(parts) > 1 else ""
-                    t = self._new_task(kind="sweep", role="sweeper", priority=2, **scope, source="voice",
+                    t = self._new_task(kind="sweep", role="sweeper", priority=3 if priority_boost else 2,
+                                       **scope, source="voice",
                                        waypoints=coverage_waypoints(part), depends_on=list(deps),
                                        title=f"掃地：{zone}{suffix}")
                     sweep_ids.append(t.id)
                 said.append(f"{zone}掃地交給掃地機" + ("分段同時作業" if len(parts) > 1 else ""))
         if mode in ("mop", "sweep_then_mop"):
             mine = role == "mopper"
-            t = self._new_task(kind="mop", role="mopper", priority=3 if mine else 2, **scope, source="voice",
+            t = self._new_task(kind="mop", role="mopper", priority=3 if (mine or priority_boost) else 2,
+                               **scope, source="voice",
                                waypoints=coverage_waypoints(cells), depends_on=list(deps) + sweep_ids,
                                pinned=pin if mine else None,
                                title=f"拖地：{zone}" + (f"（指定 {pin}）" if mine else "")
@@ -498,7 +766,6 @@ class Console:
         return [cells[i:i + k] for i in range(0, len(cells), k)]
 
     def _clear_request(self, zone, deps, pin=None):
-        world = self.sim.world
         mine = pin if pin and self.sim.robot(pin).role == "arm" else None
         ids, fixed = [], set()
         for oid, o in self.known_obstacles.items():
@@ -520,7 +787,7 @@ class Console:
             return [], f"{zone}只有{'、'.join(sorted(fixed))}，不能移動，大家會繞開"
         t = self._new_task(kind="patrol", role="arm", priority=1, zone=zone, source="voice", pinned=mine,
                            waypoints=coverage_waypoints([c for c in self.zone_cells(zone)
-                                                         if c not in self.no_go_core], 4),
+                                                         if c not in self.no_go_core and c not in self.custom_no_go], 4),
                            depends_on=list(deps), title=f"搜尋障礙物：{zone}")
         self._log("dispatch", f"{zone} 目前沒有已知障礙物，建立 {t.id} 讓障礙排除機先去巡查")
         return [t.id], (f"{zone}目前沒有已知障礙物，我先去巡查" if mine
@@ -546,7 +813,7 @@ class Console:
         self._log("dispatch", f"建立 {t.id}：障礙排除機把{OBSTACLE_KINDS[o['kind']]}搬到倉儲區")
         return t.id
 
-    # ------------------------------------------------------------------ task board
+    # ------------------------------------------------------------------ task board & smart dispatch
     def _reconcile(self):
         """Every known dirt cell must be covered by an open task of the right robot type."""
         zone_of = self.zone_of
@@ -554,7 +821,7 @@ class Console:
                       if t.status in ("pending", "assigned") and t.kind in ("sweep", "mop")]
         loose = {"sweeper": [], "mopper": []}
         for cell, info in self.known_dirt.items():
-            if self.unreachable.get(cell, 0) > self.tick or cell in self.no_go_core:
+            if self.unreachable.get(cell, 0) > self.tick or cell in self.no_go_core or cell in self.custom_no_go:
                 continue
             role = "mopper" if info["label"] == "wet" else "sweeper"
             if not any(t.role == role and t.covers(cell, zone_of) for t in open_tasks):
@@ -563,29 +830,52 @@ class Console:
             for group in clusters(cells):
                 kind = "sweep" if role == "sweeper" else "mop"
                 zone = zone_of(group[0])
+                # Slip-hazard urgency: wet spills at entrance/checkouts/fresh food bump priority slightly
+                slip = (kind == "mop" and zone in SLIP_HAZARD_ZONES and self.dispatch_policy == "smart")
                 t = self._new_task(kind=kind, role=role, priority=1, waypoints=group, cells=set(group),
-                                   title=f"定點{MODE_LABEL[kind]}：{zone} {len(group)} 處")
+                                   title=f"定點{MODE_LABEL[kind]}：{zone} {len(group)} 處" + ("（防滑優先）" if slip else ""))
                 self._log("dispatch", f"建立 {t.id}：{t.title}")
 
     def _ready(self, rid):
         st = self.status.get(rid)
-        if rid in self.held or not st or st["mode"] == "charge" or st["carrying"]:
+        if rid in self.held or rid in self.faulted or not st or st["mode"] == "charge" or st["carrying"]:
+            return False
+        if st.get("fault") in ("stuck", "offline"):
             return False
         if st["battery"] < READY_BATTERY:
+            return False
+        if st.get("dustbin") is not None and st["dustbin"] >= READY_DUSTBIN:
             return False
         return st["water"] is None or st["water"] >= 2 * LOW_WATER
 
     def _dispatch(self):
         taken = set()
+        crowded = self.sim.people.crowded_zones() if self.crowd_avoid else set()
         pending = [t for t in self.tasks.values()
                    if t.status == "pending" and t.hold_until <= self.tick
                    and all(self.tasks[d].status in ("done", "cancelled") for d in t.depends_on)]
-        pending.sort(key=lambda t: (-t.priority, t.created))
+
+        def sort_key(t):
+            slip_bonus = 1 if (self.dispatch_policy == "smart" and t.kind == "mop"
+                               and t.waypoints and self.zone_of(t.waypoints[0]) in SLIP_HAZARD_ZONES) else 0
+            return (-t.priority, -slip_bonus, t.created)
+
+        pending.sort(key=sort_key)
+
+        # Cache BFS distance maps per robot within this tick when using smart real-path costing
+        bfs_cache = {}
+        passable = lambda c: self.map.is_free(c) and c not in self.no_go_core and c not in self.custom_no_go
+
         for t in pending:
             first = t.target if t.kind == "clear" else (t.waypoints[0] if t.waypoints else None)
             if first is None:
                 t.status = "done"
                 continue
+            # Defer non-urgent routine cleaning in crowded zones
+            tz = t.zone or self.zone_of(first)
+            if crowded and t.priority <= 1 and t.source != "voice" and tz in crowded:
+                continue
+
             best = None
             for r in self.sim.robots:
                 if r.role != t.role or r.id in taken or not self._ready(r.id):
@@ -597,14 +887,29 @@ class Console:
                     continue
                 st = self.status[r.id]
                 pos = tuple(st["pos"])
-                cost = abs(pos[0] - first[0]) + abs(pos[1] - first[1]) + (100 - st["battery"]) * 0.3
+                if self.dispatch_policy == "smart":
+                    if r.id not in bfs_cache:
+                        bfs_cache[r.id] = bfs_distances(pos, passable)
+                    dist_map = bfs_cache[r.id]
+                    if t.kind == "clear":
+                        adj = [dist_map[n] for n in neighbors8(first) if n in dist_map]
+                        travel = min(adj) if adj else (abs(pos[0] - first[0]) + abs(pos[1] - first[1]) + 20)
+                    else:
+                        travel = dist_map.get(first, abs(pos[0] - first[0]) + abs(pos[1] - first[1]) + 25)
+                    # Energy feasibility check: estimate round-trip battery need
+                    est_home = abs(first[0] - r.dock[0]) + abs(first[1] - r.dock[1])
+                    est_need = (travel + len(t.waypoints) * 2 + est_home) * 0.14
+                    energy_pen = 40.0 if (st["battery"] - est_need) < LOW_BATTERY else (100 - st["battery"]) * 0.25
+                    cost = travel + energy_pen
+                else:
+                    cost = abs(pos[0] - first[0]) + abs(pos[1] - first[1]) + (100 - st["battery"]) * 0.3
                 if best is None or cost < best[0]:
                     best = (cost, r, cur)
             if best:
                 self._assign(t, best[1], best[2], best[0])
                 taken.add(best[1].id)
         if self.auto_patrol:
-            self._assign_patrols(taken)
+            self._assign_patrols(taken, crowded)
 
     @staticmethod
     def _can_preempt(cur, new):
@@ -629,39 +934,81 @@ class Console:
         if t.kind != "patrol" or t.role == "arm":
             self._log("dispatch", f"派工 {t.id} → {robot.id}（{ROLE_LABEL[robot.role]}）：{t.title}，成本 {cost:.0f}")
 
-    def _assign_patrols(self, taken):
+    def _assign_patrols(self, taken, crowded=()):
         if any(t.status == "pending" and t.role == "sweeper" for t in self.tasks.values()):
             return
         busy_zones = {t.zone for t in self.tasks.values() if t.status == "assigned" and t.kind == "patrol"}
-        patrol = [z for z in PATROL_ZONES if z in self.zones]
+        patrol = [z for z in self.sim.world.patrol_zones if z in self.zones and z not in self.forbidden_zones]
+        # Include any user-defined custom zones in patrol rotation
+        for cz in sorted(self.custom_zones):
+            if cz in self.zones and cz not in patrol and cz not in self.forbidden_zones:
+                patrol.append(cz)
         if not patrol:
             return
         for r in self.sim.robots:
             if r.role != "sweeper" or r.id in taken or not self._ready(r.id) or self.current_task(r.id):
                 continue
-            for _ in range(len(patrol)):
-                zone = patrol[self._patrol_next % len(patrol)]
-                self._patrol_next += 1
-                if zone not in busy_zones:
-                    break
-            cells = [c for c in self.zone_cells(zone) if c not in self.no_go_core]
+            avail = [z for z in patrol if z not in busy_zones and (z not in crowded or len(patrol) <= len(crowded))]
+            if not avail:
+                avail = [z for z in patrol if z not in busy_zones] or patrol
+            if self.patrol_policy == "adaptive":
+                zone = self._pick_adaptive_patrol_zone(avail, tuple(self.status[r.id]["pos"]))
+            else:
+                zone = avail[0]
+                for _ in range(len(patrol)):
+                    cand = patrol[self._patrol_next % len(patrol)]
+                    self._patrol_next += 1
+                    if cand in avail:
+                        zone = cand
+                        break
+            cells = [c for c in self.zone_cells(zone) if c not in self.no_go_core and c not in self.custom_no_go]
+            if not cells:
+                continue
+            self.total_patrols += 1
+            self.zone_patrol_visits[zone] = self.zone_patrol_visits.get(zone, 0) + 1
+            self.zone_last_patrol[zone] = self.tick
             t = self._new_task(kind="patrol", role="sweeper", priority=0, zone=zone,
-                               waypoints=coverage_waypoints(cells), title=f"巡邏清掃：{zone}")
+                               waypoints=coverage_waypoints(cells),
+                               title=f"{'熱區巡邏' if self.patrol_policy == 'adaptive' else '巡邏清掃'}：{zone}")
             busy_zones.add(zone)
             self._assign(t, r, None, 0)
 
-    # ------------------------------------------------------------------ energy and parking
+    def _pick_adaptive_patrol_zone(self, candidates, pos):
+        """UCB1 + empirical dirt hotspot rate + staleness + distance tie-breaker."""
+        total = max(1, self.total_patrols)
+        best_z, best_score = candidates[0], -1e9
+        for z in candidates:
+            visits = self.zone_patrol_visits.get(z, 0)
+            hits = self.zone_dirt_hits.get(z, 0)
+            # Empirical dirt-per-visit with mild Laplace prior
+            emp_rate = (hits + 0.5) / (visits + 1.0)
+            # UCB exploration bonus ensures low-visit zones still get checked
+            ucb = 1.6 * math.sqrt(math.log(total + 2.0) / (visits + 1.0))
+            # Staleness bonus so no zone is starved forever
+            age = (self.tick - self.zone_last_patrol.get(z, -200)) / 180.0
+            x0, y0, x1, y1 = self.zones[z]
+            dist = abs((x0 + x1) * 0.5 - pos[0]) + abs((y0 + y1) * 0.5 - pos[1])
+            score = emp_rate * 1.3 + ucb + min(2.0, age) - dist * 0.015
+            if score > best_score:
+                best_score, best_z = score, z
+        return best_z
+
+    # ------------------------------------------------------------------ energy, dustbin and parking
     def _check_energy(self):
         for r in self.sim.robots:
             st = self.status.get(r.id)
-            if not st or st["mode"] == "charge" or st["carrying"] or st["state"] in ("grasping", "placing"):
+            if (not st or r.id in self.faulted or st["mode"] == "charge"
+                    or st["carrying"] or st["state"] in ("grasping", "placing")):
                 continue  # let the arm finish what is in its gripper first
             low = st["battery"] < LOW_BATTERY
             dry = st["water"] is not None and st["water"] < LOW_WATER
-            if not (low or dry) or not self._once(r.id, "dock"):
+            full_bin = st.get("dustbin") is not None and st["dustbin"] >= HIGH_DUSTBIN
+            if not (low or dry or full_bin) or not self._once(r.id, "dock"):
                 continue
             self._send(r.id, "dock")
-            why = f"電量 {st['battery']:.0f}%" if low else f"水箱剩 {st['water']:.0f}%"
+            why = (f"電量 {st['battery']:.0f}%" if low
+                   else f"水箱剩 {st['water']:.0f}%" if dry
+                   else f"集塵盒已滿 {st['dustbin']:.0f}%")
             t = self.current_task(r.id)
             if t:
                 t.status, t.assignee = ("cancelled" if t.kind == "patrol" else "pending"), None
@@ -673,18 +1020,18 @@ class Console:
     def _park_idle(self):
         for r in self.sim.robots:
             st = self.status.get(r.id)
-            if st and st["state"] == "idle" and st["mode"] is None and not self.current_task(r.id) \
-                    and r.id not in self.held \
-                    and self._once(r.id, "park", every=10):
+            if (st and r.id not in self.faulted and st["state"] == "idle" and st["mode"] is None
+                    and not self.current_task(r.id) and r.id not in self.held
+                    and self._once(r.id, "park", every=10)):
                 self._send(r.id, "park")
 
     # ------------------------------------------------------------------ mapping (survey before work)
     def start_mapping(self, map_file, manual_zones):
         """Begin with an empty map: robots explore until no frontier is left, then the map is saved."""
-        self.map = OccupancyMap()
+        self.map = OccupancyMap(self.sim.world.w, self.sim.world.h)
         self.zones, self._zone_map = {}, None
         self.phase, self.map_file = "exploring", map_file
-        self.manual_zones = [z for z in manual_zones if z in ZONES]
+        self.manual_zones = [z for z in manual_zones if z in self.sim.world.zones]
         self._explore_start = self.tick
         for r in self.sim.robots:
             self.map.mark_free([r.dock])
@@ -694,23 +1041,29 @@ class Console:
     def load_map(self, map_file, manual_zones):
         with open(map_file, encoding="utf-8") as f:
             text = f.read()
-        self.map, zones, data = OccupancyMap.from_json(text)
-        self.zones, self._zone_map = zones, None
+        m, zones, data = OccupancyMap.from_json(text)
+        if m.w != self.sim.world.w or m.h != self.sim.world.h:
+            # Layout dimensions changed; build map from world instead of mismatched file
+            self.map = OccupancyMap.from_world(self.sim.world)
+            self.zones = {name: rect for name, (rect, _) in self.sim.world.zones.items()}
+            self._zone_map = None
+            self.phase = "given"
+            return
+        self.map, self.zones, self._zone_map = m, zones, None
         self.phase, self.map_file = "done", map_file
-        self.pending_zones = [z for z in manual_zones if z in ZONES and z not in zones]
+        self.pending_zones = [z for z in manual_zones if z in self.sim.world.zones and z not in zones]
         self._log("map", f"載入已建好的地圖（{data.get('built', '')}，{data.get('free_m2', '?')} m²）"
                          + (f"；尚待標註：{'、'.join(self.pending_zones)}" if self.pending_zones else ""))
 
     def _explore(self):
         if self.tick % 2:
             return
-        # a real lidar (Webots) is noisy: single cells by walls flicker to "unknown", so skip tiny patches
         min_unknown = 3 if self.sim.scan_source else 1
         groups = self.map.frontiers(min_unknown=min_unknown)
         self.frontier_cells = [c for g in groups for c in g]
         self.closure = self.map.closure(min_unknown=min_unknown)
         self._report_progress()
-        targets = []  # (target cell, cluster size)
+        targets = []
         for g in groups:
             cx, cy = sum(c[0] for c in g) / len(g), sum(c[1] for c in g) / len(g)
             targets.append((min(g, key=lambda c: (c[0] - cx) ** 2 + (c[1] - cy) ** 2), len(g), set(g)))
@@ -720,11 +1073,9 @@ class Console:
             if t and t.kind == "explore":
                 if t.waypoints and any(t.waypoints[0] in g for _, _, g in targets):
                     busy[r.id] = t.waypoints[0]
-                else:  # its frontier got mapped by someone else (or it arrived): pick a new one
+                else:
                     t.status = "done"
                     self._send(r.id, "cancel", task=t.id)
-        # Greedy global assignment: repeatedly take the cheapest (robot, frontier) pair; each frontier
-        # cluster gets one robot and frontiers near someone else's target cost more, so robots spread out.
         free_robots = {}
         for r in self.sim.robots:
             cur = self.current_task(r.id)
@@ -740,7 +1091,7 @@ class Console:
                     if cell not in dist:
                         continue
                     if any(o in group for o in busy.values()):
-                        continue  # one robot per frontier; spare robots go back to their docks
+                        continue
                     near = sum(1 for o in busy.values() if chebyshev(o, cell) <= 8)
                     score = dist[cell] - 2 * min(size, 12) + 25 * near
                     if best is None or score < best[0]:
@@ -756,7 +1107,7 @@ class Console:
             self._send(rid, "assign", task=t.payload())
             busy[rid] = cell
             last = self._explore_logged.get(rid)
-            if last is None or chebyshev(last, cell) > 8:  # log real changes of direction, not every hop
+            if last is None or chebyshev(last, cell) > 8:
                 self._explore_logged[rid] = cell
                 self._log("map", f"{rid} 前往未知區域邊界 {self._where_map(cell)}"
                                  f"（{size} 格交界，路程 {dist[cell] * CELL_M:.1f} m）")
@@ -768,15 +1119,13 @@ class Console:
             self._finish_mapping(complete=self._no_frontier >= 3)
 
     def _where_map(self, cell):
-        """While mapping there are no zone names yet: describe a cell by direction from the docks."""
         x, y = cell
-        ns = "北側" if y < 11 else "南側" if y > 21 else "中段"
-        ew = "西" if x < 16 else "東" if x > 31 else "中"
+        w, h = self.sim.world.w, self.sim.world.h
+        ns = "北側" if y < h * 0.34 else "南側" if y > h * 0.66 else "中段"
+        ew = "西" if x < w * 0.33 else "東" if x > w * 0.66 else "中"
         return f"{ew}{ns} {tuple(cell)}"
 
     def _report_progress(self):
-        """Log each 25% step of boundary closure: worked out from the robots' own map, since a real
-        fleet doesn't know how big the store is."""
         pct = int(100 * self.closure)
         if pct >= self._milestone + 25:
             self._milestone = pct // 25 * 25
@@ -794,7 +1143,7 @@ class Console:
         filled = self.map.tidy()
         if filled:
             self._log("map", f"整理地圖：補上 {filled} 格光達雜訊留下的零星未知格")
-        self.zones = {n: r for n, (r, _) in ZONES.items() if n not in self.manual_zones}
+        self.zones = {n: r for n, (r, _) in self.sim.world.zones.items() if n not in self.manual_zones}
         self.pending_zones = list(self.manual_zones)
         self._zone_map = None
         secs = (self.tick - self._explore_start) * 0.5
@@ -824,12 +1173,20 @@ class Console:
         shown = os.path.relpath(self.map_file, root) if self.map_file.startswith(root) else self.map_file
         self._log("map", f"地圖已存檔：{shown}")
 
-    def label_zone(self, name, rect):
-        """An operator draws a zone on the finished map and names it."""
-        canonical = name if name in ZONES else resolve_zone(name)
+    def label_zone(self, name, rect, custom=False):
+        """An operator draws a zone on the finished map and names it.
+
+        When `custom=False` (default), enforces standard zone names / aliases.
+        When `custom=True`, allows arbitrary new zone names and updates ASR prompt dynamically.
+        """
+        name = str(name or "").strip()
+        canonical = name if name in self.sim.world.zones else resolve_zone(name, extra_zones=self.zones)
         if not canonical:
-            options = "、".join(self.pending_zones or ZONES)
-            return False, f"不認得「{name}」，請用：{options}"
+            if not custom or not name:
+                options = "、".join(self.pending_zones or self.sim.world.zones)
+                return False, f"不認得「{name}」，請用：{options}"
+            canonical = name
+            self.custom_zones.add(canonical)
         x0, y0, x1, y1 = rect
         rect = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
         self.zones[canonical] = rect
@@ -837,23 +1194,66 @@ class Console:
         if canonical in self.pending_zones:
             self.pending_zones.remove(canonical)
         n = len(self.zone_cells(canonical))
-        self._log("map", f"管理員標註區域「{canonical}」{rect}，{n * CELL_M * CELL_M:.0f} m² 地面"
+        self._log("map", f"管理員標註{'自訂' if canonical in self.custom_zones else ''}區域「{canonical}」{rect}，"
+                         f"{n * CELL_M * CELL_M:.0f} m² 地面"
                          + (f"；尚待標註：{'、'.join(self.pending_zones)}" if self.pending_zones else ""))
         self._save_map()
+        if canonical in self.custom_zones:
+            self._sync_asr_prompt()
         return True, canonical
+
+    def _sync_asr_prompt(self):
+        """Notify local Whisper ASR server about newly added custom zone names (best-effort)."""
+        asr = self.sim.robots[0].asr if self.sim.robots else None
+        url = getattr(asr, "url", None)
+        if not url:
+            return
+        try:
+            body = json.dumps({"zones": list(self.zones)}, ensure_ascii=False).encode()
+            req = urllib.request.Request(f"{url}/prompt", data=body,
+                                         headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=1.5).read()
+        except OSError:
+            pass
 
     def label_pending_zones(self):
         """Demo shortcut: label every zone still waiting for an operator with its standard rectangle."""
         names = list(self.pending_zones)
         for name in names:
-            self.label_zone(name, list(ZONES[name][0]))
+            self.label_zone(name, list(self.sim.world.zones[name][0]))
         return names
+
+    def kpi_summary(self):
+        mttd = (sum(self.mttd_samples) / len(self.mttd_samples) * 0.5) if self.mttd_samples else None
+        mttr = (sum(self.mttr_samples) / len(self.mttr_samples) * 0.5) if self.mttr_samples else None
+        total_dist_m = sum(r.odometer for r in self.sim.robots) * CELL_M
+        total_bat = sum(r.battery_used for r in self.sim.robots)
+        util = (sum(r.active_ticks for r in self.sim.robots) /
+                max(1, self.tick * max(1, len(self.sim.robots)))) * 100.0
+        yields = sum(r.yield_count for r in self.sim.robots)
+        return {
+            "mttd_s": round(mttd, 1) if mttd is not None else None,
+            "mttr_s": round(mttr, 1) if mttr is not None else None,
+            "total_dist_m": round(total_dist_m, 1),
+            "utilization_pct": round(util, 1),
+            "cleaned_per_pct_bat": round(self.stats["cleaned"] / max(0.1, total_bat), 2),
+            "yields": yields,
+            "person_yields": self.sim.people.person_yields,
+        }
 
     def map_view(self):
         explored = len(self.map.free_cells()) * CELL_M * CELL_M
-        return {"phase": self.phase, "occ": self.map.chars(), "frontiers": self.frontier_cells[:600],
-                "zones": [{"name": n, "rect": list(r)} for n, r in self.zones.items()],
-                "pending_zones": list(self.pending_zones), "free_m2": round(explored),
-                "closure": round(self.closure, 3),
-                "elapsed_s": (self.tick - self._explore_start) * 0.5 if self.phase == "exploring" else None,
-                "file": self.map_file}
+        return {
+            "phase": self.phase,
+            "layout": self.sim.world.layout_name,
+            "layout_label": self.sim.world.layout_label,
+            "occ": self.map.chars(),
+            "frontiers": self.frontier_cells[:600],
+            "zones": [{"name": n, "rect": list(r), "custom": n in self.custom_zones} for n, r in self.zones.items()],
+            "forbidden_zones": [{"name": n, "rect": list(r)} for n, r in self.forbidden_zones.items()],
+            "pending_zones": list(self.pending_zones),
+            "free_m2": round(explored),
+            "closure": round(self.closure, 3),
+            "elapsed_s": (self.tick - self._explore_start) * 0.5 if self.phase == "exploring" else None,
+            "file": self.map_file,
+        }

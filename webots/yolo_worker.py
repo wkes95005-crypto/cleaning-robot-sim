@@ -1,11 +1,8 @@
-"""Run the YOLO dirt detector on the robots' camera frames.
+"""Run the YOLO detector (dirt + optional obstacles/cables) on the robots' camera frames.
 
-camera_feed writes webots/.frames/<id>.jpg while someone watches a robot's camera; this worker runs
-YOLO on every new frame and writes <id>.det.json next to it, which the dashboard server attaches to
-the image so the boxes are drawn on exactly the frame they were found in. fleet_bridge starts it
-automatically when .venv-yolo and the weights exist; it can also be run by hand:
-
-    .venv-yolo/bin/python webots/yolo_worker.py
+Auto-selects CUDA, MPS, or CPU. Supports both legacy 3-class weights (dry/wet/mixed) and full
+7-class weights (dry/wet/mixed/box/cart/pallet/cable); exports `classes` in each .det.json so
+fleet_bridge knows whether visual obstacle detection is available.
 """
 import json
 import os
@@ -21,8 +18,9 @@ WEIGHTS = os.environ.get("CLEANSIM_WEIGHTS", os.path.join(ROOT, "weights", "dirt
 CONF = float(os.environ.get("CLEANSIM_YOLO_CONF", "0.35"))
 
 model = YOLO(WEIGHTS)
-device = "mps" if torch.backends.mps.is_available() else "cpu"
+device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 names = model.names
+class_list = [names[i] for i in sorted(names)]
 seen = {}  # robot id -> mtime of the last frame processed
 
 
@@ -39,12 +37,14 @@ def frame_pose(rid, mtime):
             pass
         time.sleep(0.005)
     return None
-print(f"[yolo] {WEIGHTS} on {device}, watching {FRAMES}", flush=True)
+
+
+print(f"[yolo] {WEIGHTS} ({len(class_list)} classes: {class_list}) on {device}, watching {FRAMES}", flush=True)
 
 while True:
     busy = False
     for f in os.listdir(FRAMES) if os.path.isdir(FRAMES) else []:
-        if not f.endswith(".jpg") or ".part" in f or f.startswith("_"):  # _scene.jpg is the 3D view, not a robot
+        if not f.endswith(".jpg") or ".part" in f or f.startswith("_"):
             continue
         rid, path = f[:-4], os.path.join(FRAMES, f)
         try:
@@ -58,13 +58,19 @@ while True:
         t0 = time.perf_counter()
         try:
             r = model.predict(path, imgsz=320, conf=CONF, device=device, verbose=False)[0]
-        except Exception as e:  # frame replaced mid-read
+        except Exception as e:
             print(f"[yolo] {rid}: {e}", file=sys.stderr)
             continue
         boxes = [{"cls": names[int(c)], "conf": round(float(p), 2), "xyxy": [round(float(v), 1) for v in b]}
                  for b, c, p in zip(r.boxes.xyxy.tolist(), r.boxes.cls.tolist(), r.boxes.conf.tolist())]
-        det = {"frame": mtime, "ms": round((time.perf_counter() - t0) * 1000, 1), "size": list(r.orig_shape[::-1]),
-               "boxes": boxes, "pose": frame_pose(rid, mtime)}
+        det = {
+            "frame": mtime,
+            "ms": round((time.perf_counter() - t0) * 1000, 1),
+            "size": list(r.orig_shape[::-1]),
+            "classes": class_list,
+            "boxes": boxes,
+            "pose": frame_pose(rid, mtime),
+        }
         tmp = os.path.join(FRAMES, f"{rid}.det.part")
         with open(tmp, "w") as out:
             json.dump(det, out)
