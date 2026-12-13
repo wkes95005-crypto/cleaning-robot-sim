@@ -101,12 +101,27 @@ python3 -m unittest discover -s tests -t .
 | 語音轉文字 `[asr]` | `whisper`：儀表板 🎤 錄音，交給本機 Whisper（mlx-whisper，`.venv-asr`）轉成文字 | `backend = "text"`：只用打字，🎤 改用瀏覽器的語音辨識（Chrome 會經過 Google） |
 | 髒污偵測 `[detector]` | `sim`：讀真實髒污並加入誤判 | `backend = "yolo"` 的介面已預留；2D 模擬沒有鏡頭影像，要接 Gazebo / Webots 或實拍影像才能真正推論 |
 
-### 本地 LLM（Gemma 3 4B）
+### 本地 LLM（Gemma 3 4B / Llama 3.2 3B 免重啟熱切換）
+
+**Ubuntu / Linux 安裝 Ollama 與下載模型**：
+
+```bash
+sudo apt update && sudo apt install -y curl
+curl -fsSL https://ollama.com/install.sh | sh
+sudo systemctl enable --now ollama   # 或另開終端機執行 ollama serve
+
+ollama pull gemma3:4b                # 預設模型（約 3.4 GB，中文理解與推理較佳）
+ollama pull llama3.2:3b              # 輕量高速模型（約 2.0 GB，可在儀表板即時熱切換對比）
+ollama list
+```
+
+**macOS 安裝**：
 
 ```bash
 brew install ollama && brew services start ollama
-ollama pull gemma3:4b        # 約 3.4 GB，16 GB 的 Mac 可以和 Webots、YOLO 同時跑
-python3 tools/eval_planner.py   # 用 16 句口語指令比較規則和 LLM
+ollama pull gemma3:4b
+ollama pull llama3.2:3b
+python3 tools/eval_planner.py        # 用 16 句口語指令比較規則和 LLM
 ```
 
 - 規劃器把 JSON schema 交給 Ollama 的 structured output，模型只能輸出合法的動作、區域和模式；系統提示另附 5 個示範例句。
@@ -226,3 +241,17 @@ python3 webots/make_world.py
   python3 tools/benchmark.py --seeds 3 --ticks 1000 --people --csv report.csv
   python3 tools/eval_planner.py --extended --rule-only
   ```
+
+### 6. 閉環 AI 代理人、本機多模型熱切換、安全快道與手動防呆接管（`sim/agent.py`、`tools/cli.py`）
+- **自建閉環 AI 代理人（Plan → Execute → Observe → Re-Plan）**：
+  - 零外部重型框架依賴，支援 **Ollama**（GBNF JSON Schema `maxItems: 5` + `repeat_penalty: 1.15`）與 **OpenAI-compatible** 端點，並可在儀表板一鍵免重啟熱切換本機模型（`gemma3:4b` ↔ `llama3.2:3b` ↔ `rule`），切換時自動呼叫 `keep_alive: 0` 釋放舊模型記憶體、預熱新模型 KV-Cache，且**自動保留並續跑切換前未完成的任務與 FIFO 佇列**。
+  - **感測閘控推理與閉環異常自癒**：支援唯讀感測工具（`find_dirtiest_zone`、`find_nearest_dirty_zone`、`find_best_robot`、`inspect_world`）實測後再派工；當目標受障礙阻擋時自動派 A1 優先清除，當窄道 `reactive` 避碰反覆死鎖時自動升級為 `WHCA*` 時空協同，並於對話窗內嵌**可折疊推理時間軸**（`思考 → 工具呼叫 → 觀測 → 自癒重規劃`）與模型／耗時／Token 標籤。
+  - **`<10ms` 緊急安全快速通道 & FIFO 多指令佇列**：獨立攔截「急停／緊急停止／立刻停／全部停下」繞過 LLM 0ms 煞停並清空佇列；支援換行與分號（`；`）批次排隊依序執行、單筆移除、每筆結束自動清除模型上下文（多輪澄清追問除外）。
+- **單機手動接管（`TELEOP`）與防呆互鎖**：
+  - 選中任一機器人可於 `AUTO` 與 `TELEOP` 間切換；`AUTO` 模式下網頁 D-pad 與 `WASD`/方向鍵自動**防呆鎖定**，僅 `Space` / `🛑 急停` 永遠有效；切入 `TELEOP` 時立即觸發人工搶佔護欄（釋放原任務給健康機器人接手並清空該機佇列），可鍵盤駕駛並按 `E` 手動清潔或夾取／放下障礙物（亦同步支援 Webots `physics` 差速輪）。
+- **多演算法對照、掃拖編隊跟隨與語音／開發體驗升級**：
+  - 全域路徑規劃即時切換 **`A*` / `Dijkstra` / `Weighted A*`**，可勾選「搜尋展開格」疊層與 KPI 平均展開數直觀對比；Webots 物理模式支援 **`Regulated Pure Pursuit` ↔ `DWB 動態避障`** 區域控制器即時切換。
+  - 新增 **掃拖編隊跟隨模式（Tandem Follow）**（M1 自動跟隨在掃地機身後即時接力拖地，畫布繪製跟隨連線）、**交會／禮讓黃色動態光圈**、**地圖點擊前往（Click-to-Go）**、**麥克風裝置偵測＋即時收音音量條＋`Alt+V` 語音快捷鍵**、**`/api/health` 健康檢查**、**伺服器埠號衝突自動遞補（`8780~8790`）**，以及終端機互動 CLI：
+    ```bash
+    python3 tools/cli.py --url http://127.0.0.1:8780
+    ```

@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 
 from .mapping import lidar_scan, make_rng
-from .pathfinding import astar, chebyshev, coop_astar, neighbors4, neighbors8
+from .pathfinding import astar, chebyshev, coop_search, global_search, neighbors4, neighbors8
 from .perception import view_cells
 
 ROLE_LABEL = {"sweeper": "掃地機", "mopper": "拖地機", "arm": "障礙排除機"}
@@ -28,6 +28,14 @@ class Robot:
         self.patience = patience  # ticks to wait for another robot before routing around it
         self.state = "idle"
         self.mode = "park"        # None | "park" (go home and wait) | "charge" (go home, unavailable until full)
+        self.control_mode = "auto"  # "auto" | "teleop" (manual operator takeover with safety interlock)
+        self.teleop_vel = (0.0, 0.0)  # optional (v, w) for Webots physics manual driving
+        self.follow_target = None  # sweeper id when mopper is in tandem-follow mode
+        self.yield_info = None     # {"reason": "robot"|"person", "other": id, "until": tick}
+        self.last_search_explored = []
+        self.last_search_stats = {"algo": "astar", "expanded": 0, "ms": 0.0}
+        self.search_expansions = 0
+        self.search_count = 0
         self.task = None
         self.path = []
         self.local_blocked = set()
@@ -63,10 +71,74 @@ class Robot:
             "dustbin": None if self.dustbin is None else round(self.dustbin, 1),
             "state": self.state,
             "mode": self.mode,
+            "control_mode": self.control_mode,
+            "follow_target": self.follow_target,
             "task": self.task["id"] if self.task else None,
             "carrying": self.carrying.id if self.carrying else None,
             "fault": self.fault,
         }
+
+    def teleop_move(self, dx, dy):
+        """Move one grid cell manually when in TELEOP mode (respects walls, obstacles, robots, people)."""
+        if self.control_mode != "teleop" or self.fault in ("offline", "stuck"):
+            return False, "機器人不在 TELEOP 手動模式或處於異常狀態"
+        dx = max(-1, min(1, int(dx)))
+        dy = max(-1, min(1, int(dy)))
+        if dx == 0 and dy == 0:
+            self.teleop_vel = (0.0, 0.0)
+            return True, "原地停止"
+        nxt = (self.pos[0] + dx, self.pos[1] + dy)
+        self.heading = math.atan2(dy, dx)
+        if not self.sim.world.in_bounds(nxt) or self.sim.world.blocked(nxt):
+            return False, "前方有牆壁或障礙物"
+        if self.sim.try_move(self, nxt):
+            self.path = []
+            self.odometer += 1
+            self.state = "teleop"
+            self._drain("move")
+            if self.sim.reservations:
+                self.sim.reservations.reserve_path(self.id, self.pos, [], self.sim.tick, hold=2)
+            self._check_wheel_tracking()
+            return True, f"移動至 {nxt}"
+        return False, "前方有其他機器人或顧客，安全避讓禁止碰撞"
+
+    def teleop_action(self):
+        """Manual work trigger in TELEOP mode: clean adjacent dirt, or grasp/place adjacent obstacle."""
+        if self.control_mode != "teleop" or self.fault in ("offline", "stuck"):
+            return False, "機器人不在 TELEOP 手動模式"
+        if self.role in ("sweeper", "mopper"):
+            cleaned = self._clean_here()
+            if cleaned:
+                self._drain("work")
+                return True, f"手動清理 {len(cleaned)} 格"
+            return False, "周圍沒有適合本機清理的髒污"
+        # Arm robot: grasp nearby movable obstacle or place carried obstacle on an adjacent free cell
+        w = self.sim.world
+        if self.carrying:
+            cands = [n for n in neighbors4(self.pos) if w.is_floor(n) and not w.blocked(n) and n not in self.sim.occupied]
+            if not cands:
+                return False, "周圍沒有可放置障礙物的空位"
+            drop = cands[0]
+            oid = self.carrying.id
+            w.place(oid, drop)
+            self.carrying = None
+            self.sim.console.known_obstacles[oid] = {
+                "cell": drop, "kind": w.obstacles[oid].kind,
+                "movable": w.obstacles[oid].movable, "stored": drop in w.drop_cells,
+            }
+            self.sim.console._refresh_no_go()
+            self._drain("work")
+            return True, f"已放下障礙物至 {drop}"
+        for n in neighbors8(self.pos):
+            oid = w.obstacle_cells.get(n)
+            if oid is not None and w.obstacles[oid].movable:
+                self.carrying = w.pick(oid)
+                self.local_blocked.discard(n)
+                self.sim.console.known_obstacles.pop(oid, None)
+                self.sim.console._refresh_no_go()
+                self._drain("work")
+                return True, f"已夾起 {n} 的障礙物"
+        return False, "周圍沒有可夾取的障礙物"
 
     def _on_message(self, m):
         if m.topic == "assign":
@@ -106,18 +178,48 @@ class Robot:
         self._perceive()
         if self.sim.lidar:
             self._scan()
+        if self.yield_info and self.sim.tick > self.yield_info.get("until", 0):
+            self.yield_info = None
+        if self.control_mode == "teleop":
+            self.state = "teleop"
+            self.follow_target = None
+            self.path = []
+            self._drain("idle")
+            if self.sim.reservations:
+                self.sim.reservations.reserve_path(self.id, self.pos, [], self.sim.tick, hold=2)
+            self.send("status", **self.status())
+            return
         if self.busy:
             self._work_tick()
             self.active_ticks += 1
         elif self.mode and self.pos == self.dock:
+            self.follow_target = None
             self._at_dock()
         else:
             goal = self._goal()
             if goal is None:
-                self.state = "idle"
-                self._drain("idle")
-                if self.sim.reservations:
-                    self.sim.reservations.reserve_path(self.id, self.pos, [], self.sim.tick, hold=1)
+                # Tandem sweeper-mopper follow mode: shadow an active sweeper & mop fresh wet residue
+                tandem_goal = self._tandem_goal()
+                if tandem_goal is not None:
+                    cleaned = self._clean_here()
+                    if cleaned:
+                        self.busy, self.action, self.state = len(cleaned), "clean", "cleaning"
+                        self.active_ticks += 1
+                    elif self.pos in tandem_goal:
+                        self.state = "idle"
+                        self._drain("idle")
+                        if self.sim.reservations:
+                            self.sim.reservations.reserve_path(self.id, self.pos, [], self.sim.tick, hold=1)
+                    else:
+                        self._move_toward(tandem_goal)
+                        if self.state == "moving":
+                            self.active_ticks += 1
+                else:
+                    self.follow_target = None
+                    self.state = "idle"
+                    self._drain("idle")
+                    if self.sim.reservations:
+                        self.sim.reservations.reserve_path(self.id, self.pos, [], self.sim.tick, hold=1)
             elif self.pos in goal:
                 self._arrive()
                 self.active_ticks += 1
@@ -277,6 +379,44 @@ class Robot:
                     cost += 10
         return cost
 
+    def _tandem_goal(self):
+        """Tandem leader-follower cleaning: when enabled, idle mopper trails an active sweeper."""
+        con = self.sim.console
+        if (self.role != "mopper" or not getattr(con, "tandem_follow", False)
+                or self.mode is not None or self.task is not None
+                or self.id in con.held or self.id in con.faulted
+                or con.phase == "exploring"):
+            return None
+        if self.battery < 30 or (self.water is not None and self.water < 20):
+            return None
+        # Prefer a sweeper actively sweeping/patrolling out on the floor (especially near mixed/wet dirt)
+        candidates = [
+            r for r in self.sim.robots
+            if r.role == "sweeper" and r.fault is None and r.control_mode == "auto"
+            and r.mode is None and r.task is not None and r.pos != r.dock
+        ]
+        if not candidates:
+            return None
+        leader = min(candidates, key=lambda r: (
+            0 if r.task and r.task.get("kind") == "sweep" else 1,
+            abs(r.pos[0] - self.pos[0]) + abs(r.pos[1] - self.pos[1]),
+        ))
+        self.follow_target = leader.id
+        # Opportunistically clean any adjacent wet cell right beside us
+        if any(self._dirty_for_me(c) for c in [self.pos] + neighbors8(self.pos)):
+            return {self.pos}
+        # Otherwise target passable ring 2..3 cells behind/around leader
+        dist = chebyshev(self.pos, leader.pos)
+        if 2 <= dist <= 3:
+            return {self.pos}
+        ring = {
+            (leader.pos[0] + dx, leader.pos[1] + dy)
+            for dx in range(-3, 4) for dy in range(-3, 4)
+            if 2 <= max(abs(dx), abs(dy)) <= 3
+            and self._passable((leader.pos[0] + dx, leader.pos[1] + dy))
+        }
+        return ring or None
+
     def _replan(self, goal, avoid_robots=False):
         others = {r.pos for r in self.sim.robots if r is not self} if avoid_robots else set()
         people_cells = self.sim.people.cells() if self.sim.people.enabled else set()
@@ -284,13 +424,25 @@ class Robot:
         def can_walk(c):
             return self._passable(c) and c not in others and c not in people_cells
 
+        algo = getattr(self.sim, "global_planner", "astar")
+        track = bool(getattr(self.sim, "track_search", False))
         if self.sim.path_planner == "whca" and self.sim.reservations is not None:
-            path = coop_astar(self.pos, goal, can_walk, self.sim.reservations, self.id,
-                              self.sim.tick, extra_cost=self._hazard_cost)
+            path, stats = coop_search(
+                self.pos, goal, can_walk, self.sim.reservations, self.id,
+                self.sim.tick, extra_cost=self._hazard_cost, algo=algo, track_explored=track,
+            )
             if path is not None:
                 self.sim.reservations.reserve_path(self.id, self.pos, path, self.sim.tick)
-            return path
-        return astar(self.pos, goal, can_walk, self._hazard_cost)
+        else:
+            path, stats = global_search(
+                self.pos, goal, can_walk, extra_cost=self._hazard_cost, algo=algo, track_explored=track,
+            )
+        self.last_search_stats = {"algo": stats["algo"], "expanded": stats["expanded"], "ms": stats["ms"]}
+        self.last_search_explored = stats["explored"] if track else []
+        if stats["expanded"] > 0:
+            self.search_expansions += stats["expanded"]
+            self.search_count += 1
+        return path
 
     def _move_toward(self, goal):
         need_replan = (not self.path or self.path[-1] not in goal
@@ -313,6 +465,8 @@ class Robot:
             self.path.pop(0)
             self.state = "waiting"
             self.yield_count += 1
+            near_peer = next((r.id for r in self.sim.robots if r is not self and chebyshev(r.pos, self.pos) <= 2), None)
+            self.yield_info = {"reason": "robot", "other": near_peer or "他車", "until": self.sim.tick + 4}
             self._drain("idle")
             if self.sim.reservations:
                 self.sim.reservations.reserve_path(self.id, self.pos, self.path, self.sim.tick)
@@ -323,6 +477,8 @@ class Robot:
             self.wait += 1
             self.state = "waiting"
             self.sim.people.person_yields += 1
+            who_p = next((p.id for p in self.sim.people.people if p.pos == nxt), "顧客")
+            self.yield_info = {"reason": "person", "other": who_p, "until": self.sim.tick + 4}
             self._drain("idle")
             if self.wait >= 2:
                 detour = self._replan(goal, avoid_robots=True)
@@ -344,9 +500,11 @@ class Robot:
         self.wait += 1
         self.state = "waiting"
         self.yield_count += 1
+        blocker = next((r.id for r in self.sim.robots if r.pos == nxt), None)
+        if blocker:
+            self.yield_info = {"reason": "robot", "other": blocker, "until": self.sim.tick + 4}
         self._drain("idle")
         if self.wait >= self.patience:
-            blocker = next((r.id for r in self.sim.robots if r.pos == nxt), None)
             detour = self._replan(goal, avoid_robots=True)
             if detour:
                 self.path = detour
@@ -388,7 +546,8 @@ class Robot:
             self.state = "grasping" if self.action == "grasp" else "placing"
             return
         t["waypoints"].pop(0)
-        cleaned = self._clean_here() if t["kind"] in ("sweep", "mop", "patrol") else []
+        do_clean = t["kind"] in ("sweep", "mop", "patrol") or (t["kind"] == "goto" and t.get("clean_around"))
+        cleaned = self._clean_here() if do_clean else []
         self.send("progress", task=t["id"], waypoints=t["waypoints"])
         if cleaned:
             self.busy, self.action, self.state = len(cleaned), "clean", "cleaning"

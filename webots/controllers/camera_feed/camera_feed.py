@@ -68,13 +68,16 @@ detect_file = os.path.join(frames, "_detect_fps")
 pose_out, pose_tmp = os.path.join(frames, f"{rid}.pose.json"), os.path.join(frames, f"{rid}.pose.part")
 next_scan = LIDAR_MS / 1000
 
-# Localization state for physics mode (noisy wheel odometry + 2D scan matching)
+# Localization & local controller state for physics mode (noisy wheel odometry + 2D scan matching)
 static_map = OccupancyMap.from_world(World()) if DRIVE_MODE == "physics" else None
 odom_pose = None  # [x, y, yaw]
 prev_wheels = None
 rng = random.Random(f"odom-{rid}")
 drive_target = None  # (tx, ty) in Webots metres
 carrying_arm = False
+local_controller = os.environ.get("CLEANSIM_LOCAL_CONTROLLER", "pure_pursuit")  # pure_pursuit | dwb
+control_mode = "auto"  # auto | teleop
+teleop_vw = (0.0, 0.0)
 
 
 def true_pose():
@@ -121,7 +124,7 @@ def drive_wheels(v, w):
 
 
 def poll_commands():
-    global drive_target, carrying_arm
+    global drive_target, carrying_arm, local_controller, control_mode, teleop_vw
     if not cmd_rx:
         return
     while cmd_rx.getQueueLength() > 0:
@@ -133,6 +136,79 @@ def poll_commands():
             drive_target = tuple(msg["target"]) if msg["target"] else None
         if "carrying" in msg:
             carrying_arm = bool(msg["carrying"])
+        if msg.get("controller") in ("pure_pursuit", "dwb"):
+            local_controller = msg["controller"]
+        if msg.get("control_mode") in ("auto", "teleop"):
+            control_mode = msg["control_mode"]
+        if "teleop_vw" in msg and isinstance(msg["teleop_vw"], (list, tuple)) and len(msg["teleop_vw"]) == 2:
+            teleop_vw = (float(msg["teleop_vw"][0]), float(msg["teleop_vw"][1]))
+
+
+def _lidar_sectors(ranges):
+    """Return (front_min, left_min, right_min) clearance in metres from 360-deg lidar."""
+    if not ranges:
+        return 4.0, 4.0, 4.0
+    n = len(ranges)
+    mid = n // 2
+
+    def smin(a, b):
+        vals = [ranges[i % n] for i in range(a, b) if math.isfinite(ranges[i % n]) and ranges[i % n] > 0.05]
+        return min(vals) if vals else 4.0
+
+    cone = max(4, n // 12)
+    side = max(8, n // 4)
+    return smin(mid - cone, mid + cone), smin(mid + cone, mid + side), smin(mid - side, mid - cone)
+
+
+def _pure_pursuit_vw(x, y, th, tx, ty, front_min, left_min, right_min):
+    """Regulated Pure Pursuit lookahead controller with curvature & proximity regulation."""
+    dist = math.hypot(tx - x, ty - y)
+    if dist < 0.08:
+        return 0.0, 0.0
+    alpha = math.atan2(ty - y, tx - x) - th
+    alpha = math.atan2(math.sin(alpha), math.cos(alpha))
+    if abs(alpha) > 0.9:
+        return 0.0, max(-MAX_W, min(MAX_W, 2.4 * alpha))
+    L = max(0.25, min(0.85, dist))
+    curvature = 2.0 * math.sin(alpha) / L
+    # Curvature speed regulation + obstacle proximity slowdown
+    reg_curv = 1.0 / (1.0 + 0.55 * abs(curvature))
+    reg_obs = min(1.0, max(0.0, (front_min - 0.24) / 0.45))
+    v = MAX_V * min(1.0, dist / 0.30) * reg_curv * reg_obs
+    w = max(-MAX_W, min(MAX_W, v * curvature + 0.8 * alpha))
+    # Right-hand passing/meeting bias if ahead is tight but right side is clearer
+    if front_min < 0.55 and right_min > left_min + 0.15:
+        w = max(-MAX_W, w - 0.55)
+    return v, w
+
+
+def _dwb_vw(x, y, th, tx, ty, ranges):
+    """Lightweight Dynamic Window Approach scoring candidate (v, w) arcs against goal & lidar."""
+    dist_now = math.hypot(tx - x, ty - y)
+    if dist_now < 0.08:
+        return 0.0, 0.0
+    front_min, left_min, right_min = _lidar_sectors(ranges)
+    best_score, best_cmd = -1e9, (0.0, 0.0)
+    dt_pred = 0.55
+    for v in (0.0, 0.18, 0.36, MAX_V):
+        for w in (-2.0, -1.2, -0.5, 0.0, 0.5, 1.2, 2.0):
+            if v == 0.0 and w == 0.0:
+                continue
+            # Predict pose along short circular arc
+            th2 = th + w * dt_pred
+            nx = x + v * math.cos(th + 0.5 * w * dt_pred) * dt_pred
+            ny = y + v * math.sin(th + 0.5 * w * dt_pred) * dt_pred
+            # Check sector clearance for chosen turn direction
+            clear = front_min if abs(w) < 0.6 else (left_min if w > 0 else right_min)
+            if v > 0 and clear < 0.26:
+                continue
+            d_goal = math.hypot(tx - nx, ty - ny)
+            ang_err = abs(math.atan2(math.sin(math.atan2(ty - ny, tx - nx) - th2),
+                                     math.cos(math.atan2(ty - ny, tx - nx) - th2)))
+            score = (dist_now - d_goal) * 4.2 - ang_err * 0.65 + min(clear, 1.2) * 0.55 + v * 0.35
+            if score > best_score:
+                best_score, best_cmd = score, (v, w)
+    return best_cmd
 
 
 def step_physics_drive():
@@ -140,26 +216,25 @@ def step_physics_drive():
         arm_m.setPosition(-0.65 if carrying_arm else 0.0)
     if DRIVE_MODE != "physics":
         return
+    ranges = lidar.getRangeImage()
+    front_min, left_min, right_min = _lidar_sectors(ranges)
+    if control_mode == "teleop":
+        v, w = teleop_vw
+        if v > 0 and front_min < 0.24:
+            v = 0.0
+        drive_wheels(max(-MAX_V, min(MAX_V, v)), max(-MAX_W, min(MAX_W, w)))
+        return
     if not drive_target:
         drive_wheels(0.0, 0.0)
         return
     x, y, th = pose()
     tx, ty = drive_target
-    dist = math.hypot(tx - x, ty - y)
-    if dist < 0.08:
-        drive_wheels(0.0, 0.0)
-        return
-    err = math.atan2(ty - y, tx - x) - th
-    err = math.atan2(math.sin(err), math.cos(err))
-    w = max(-MAX_W, min(MAX_W, 3.2 * err))
-    v = 0.0 if abs(err) > 0.65 else MAX_V * min(1.0, dist / 0.25) * math.cos(err)
-    # Local lidar emergency brake
-    ranges = lidar.getRangeImage()
-    if ranges:
-        n = len(ranges)
-        front = [r for r in ranges[n // 2 - 8:n // 2 + 8] if math.isfinite(r) and r > 0]
-        if v > 0 and front and min(front) < 0.24:
-            v = 0.0
+    if local_controller == "dwb":
+        v, w = _dwb_vw(x, y, th, tx, ty, ranges)
+    else:
+        v, w = _pure_pursuit_vw(x, y, th, tx, ty, front_min, left_min, right_min)
+    if v > 0 and front_min < 0.24:
+        v = 0.0
     drive_wheels(v, w)
 
 

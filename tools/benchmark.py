@@ -24,10 +24,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sim.engine import Simulation  # noqa: E402
 
 POLICIES = [
-    ("baseline", {"patrol_policy": "round_robin", "cost_policy": "manhattan", "path_planner": "reactive"}),
-    ("adaptive_patrol", {"patrol_policy": "adaptive", "cost_policy": "manhattan", "path_planner": "reactive"}),
-    ("smart_dispatch", {"patrol_policy": "adaptive", "cost_policy": "smart", "path_planner": "reactive"}),
-    ("full_whca", {"patrol_policy": "adaptive", "cost_policy": "smart", "path_planner": "whca"}),
+    ("baseline", {"patrol_policy": "round_robin", "cost_policy": "manhattan", "path_planner": "reactive", "global_planner": "astar", "self_heal": False}),
+    ("dijkstra_base", {"patrol_policy": "round_robin", "cost_policy": "manhattan", "path_planner": "reactive", "global_planner": "dijkstra", "self_heal": False}),
+    ("adaptive_patrol", {"patrol_policy": "adaptive", "cost_policy": "manhattan", "path_planner": "reactive", "global_planner": "astar", "self_heal": False}),
+    ("smart_dispatch", {"patrol_policy": "adaptive", "cost_policy": "smart", "path_planner": "reactive", "global_planner": "astar", "self_heal": False}),
+    ("full_whca", {"patrol_policy": "adaptive", "cost_policy": "smart", "path_planner": "whca", "global_planner": "astar", "self_heal": True}),
+    ("tandem_whca", {"patrol_policy": "adaptive", "cost_policy": "smart", "path_planner": "whca", "global_planner": "astar", "tandem_follow": True, "self_heal": True}),
 ]
 
 
@@ -56,6 +58,7 @@ def run_once(policy_cfg, seed, ticks, layout, people, mean_interval_s):
         "dist_m": kpi["total_dist_m"],
         "util_pct": kpi["utilization_pct"],
         "eff": kpi["cleaned_per_pct_bat"],
+        "avg_exp": kpi.get("avg_search_expanded", 0.0),
         "yields": kpi["yields"],
         "collisions": st["collisions"] + st["person_collisions"],
     }
@@ -81,7 +84,7 @@ def main():
     print(f"Benchmark: layout={args.layout}, ticks={args.ticks} ({args.ticks * 0.5:.0f}s), "
           f"seeds={args.seeds}, people={'on' if args.people else 'off'}\n")
     header = (f"{'Policy':<16} {'MTTD(s)':>8} {'MTTR(s)':>8} {'Cleaned':>8} {'Left':>6} "
-              f"{'Obs':>5} {'Dist(m)':>8} {'Util%':>7} {'Eff':>6} {'Yield':>7} {'Coll':>5}")
+              f"{'Obs':>5} {'Dist(m)':>8} {'Util%':>7} {'Eff':>6} {'AvgExp':>7} {'Yield':>7} {'Coll':>5}")
     print(header)
     print("-" * len(header))
 
@@ -95,7 +98,7 @@ def main():
         summary.append(row)
         print(f"{name:<16} {avg['mttd_s']:8.1f} {avg['mttr_s']:8.1f} {avg['cleaned']:8.1f} {avg['dirt_left']:6.1f} "
               f"{avg['obstacles']:5.1f} {avg['dist_m']:8.1f} {avg['util_pct']:7.1f} {avg['eff']:6.2f} "
-              f"{avg['yields']:7.1f} {avg['collisions']:5.1f}")
+              f"{avg['avg_exp']:7.1f} {avg['yields']:7.1f} {avg['collisions']:5.1f}")
 
     print(f"\nCompleted in {time.perf_counter() - t0:.1f}s")
 

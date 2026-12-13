@@ -24,6 +24,7 @@
     <button id="btn-event" title="馬上隨機產生一件垃圾或障礙物">產生一件</button>
     <label class="toggle" title="開啟動態顧客與店員模擬（逛貨架、收銀排隊、社交安全避讓）"><input type="checkbox" id="people-on">顧客模擬</label>
     <label class="toggle" title="用瀏覽器語音合成唸出各機器人的回覆"><input type="checkbox" id="tts-on">語音播報</label>
+    <button id="btn-estop" class="danger" title="0ms 安全快速通道：緊急煞停全體機隊並清空佇列（快捷鍵 Space）">🛑 急停</button>
   </div>
 </header>
 
@@ -54,6 +55,7 @@
     <div class="toolbar">
       <span class="label">工具：</span>
       <label><input type="radio" name="tool" value="none" checked>選取</label>
+      <label title="點擊地圖任一地面格，派選中機器人前往勘查並清理周圍"><input type="radio" name="tool" value="goto:clean">🎯 點擊前往</label>
       <label><input type="radio" name="tool" value="dirt:dry"><i class="sw dry"></i>乾垃圾</label>
       <label><input type="radio" name="tool" value="dirt:wet"><i class="sw wet"></i>液體</label>
       <label><input type="radio" name="tool" value="dirt:mixed"><i class="sw mixed"></i>混合髒污</label>
@@ -72,17 +74,13 @@
       <label><input type="checkbox" id="show-view" checked>鏡頭視野</label>
       <label><input type="checkbox" id="show-lidar" checked>光達射線</label>
       <label><input type="checkbox" id="show-heatmap">髒污熱力圖</label>
-      <label><input type="checkbox" id="show-truth" checked>顯示尚未發現物件</label>
-      <label class="pol">巡邏
-        <select id="pol-patrol">
-          <option value="adaptive">UCB 熱區自適應</option>
-          <option value="round_robin">固定輪詢</option>
-        </select>
-      </label>
-      <label class="pol">派工
-        <select id="pol-dispatch">
-          <option value="smart">智慧實際路程</option>
-          <option value="manhattan">曼哈頓距離</option>
+      <label title="顯示 A* / Dijkstra 路徑搜尋時展開的節點格"><input type="checkbox" id="show-search">搜尋展開格</label>
+      <label><input type="checkbox" id="show-truth" checked>尚未發現物件</label>
+      <label class="pol">全域
+        <select id="pol-global">
+          <option value="astar">A* 啟發式</option>
+          <option value="dijkstra">Dijkstra 最短路</option>
+          <option value="wastar">Weighted A*</option>
         </select>
       </label>
       <label class="pol">避碰
@@ -91,6 +89,26 @@
           <option value="reactive">單步反應繞道</option>
         </select>
       </label>
+      <label class="pol" title="Webots 物理差速模式區域控制器">控制器
+        <select id="pol-local">
+          <option value="pure_pursuit">Pure Pursuit</option>
+          <option value="dwb">DWB 動態避障</option>
+        </select>
+      </label>
+      <label class="pol">巡邏
+        <select id="pol-patrol">
+          <option value="adaptive">UCB 熱區</option>
+          <option value="round_robin">固定輪詢</option>
+        </select>
+      </label>
+      <label class="pol">派工
+        <select id="pol-dispatch">
+          <option value="smart">智慧路程</option>
+          <option value="manhattan">曼哈頓</option>
+        </select>
+      </label>
+      <label class="pol" title="拖地機 M1 跟隨在掃地機身後即時接力拖地"><input type="checkbox" id="pol-tandem">掃拖跟隨</label>
+      <label class="pol" title="路徑受阻自動叫 A1 清障礙、窄道頻繁死鎖自動升 WHCA*"><input type="checkbox" id="pol-selfheal" checked>閉環自癒</label>
       <label class="pol" title="模擬無線掉包率，測試通訊容錯">掉包
         <select id="pol-drop">
           <option value="0">0%</option>
@@ -104,12 +122,14 @@
       <span><i class="dot mopper"></i>拖地機 M1</span>
       <span><i class="dot arm"></i>障礙排除機 A1</span>
       <span><i class="dot person"></i>顧客／店員</span>
+      <span><i class="ring yield"></i>交會禮讓</span>
+      <span><i class="ring teleop"></i>TELEOP 手動</span>
       <span><i class="sq nogo"></i>禁區</span>
       <span><i class="sq buffer"></i>避讓緩衝</span>
-      <span><i class="sq wetfloor"></i>拖後乾燥中</span>
-      <span><i class="sq faint"></i>半透明＝尚未發現</span>
+      <span><i class="sq wetfloor"></i>乾燥中</span>
+      <span><i class="sq faint"></i>尚未發現</span>
       <span><i class="sq unknown"></i>未探索</span>
-      <span><i class="sq frontier"></i>探索邊界</span>
+      <span><i class="sq frontier"></i>邊界</span>
     </div>
     <div class="stats" id="stats"></div>
     <div class="nogo-pills" id="nogo-pills"></div>
@@ -135,17 +155,100 @@
       <div class="cam-thumbs" id="cam-thumbs"></div>
       <label class="cam-opt"><input type="checkbox" id="cam-thumbs-on" checked> 同時顯示其他機器人縮圖（每秒 1 張）</label>
     </div>
-    <div class="panel">
-      <h2>對機器人說話 <small>（按鈕或數字鍵 1–4 切換；支援狀態查詢、預約排程與多輪對話）</small></h2>
+
+    <!-- Self-Built Local LLM AI Agent + Multi-Model Switch + Mic Meter + FIFO Queue -->
+    <div class="panel agent-panel">
+      <div class="panel-head">
+        <h2>AI 閉環代理人與語音控制 <small>（1–4 切換對象）</small></h2>
+        <div class="agent-badges">
+          <span id="agent-model-badge" class="pill info">rule</span>
+          <span id="agent-state-badge" class="pill ok">READY</span>
+        </div>
+      </div>
+
+      <div class="model-bar">
+        <div class="model-row">
+          <span class="mini-lbl">🧠 模型熱切換</span>
+          <div id="model-pills" class="model-pills"></div>
+          <button id="btn-refresh-models" class="mini" title="查詢本機 Ollama 可用模型">🔄 更新</button>
+        </div>
+        <div id="model-detail" class="model-detail">支援運行中免重啟切換本地 Ollama 模型與規則引擎（自動釋放舊模型記憶體並保留佇列續跑）。</div>
+      </div>
+
       <div class="talk-tabs" id="talk-tabs"></div>
+
+      <div class="voice-bar">
+        <div class="voice-row">
+          <button id="mic" title="中文語音輸入（快捷鍵 Alt+V）">🎤 語音輸入</button>
+          <select id="mic-select" title="選擇麥克風裝置">
+            <option value="">🎙️ 系統預設麥克風</option>
+          </select>
+          <button id="btn-detect-mic" class="mini" title="偵測並更新麥克風清單">🔄 偵測麥克風</button>
+        </div>
+        <div class="voice-opts">
+          <div class="mic-meter-wrap">
+            <span>音量</span>
+            <div class="mic-meter-bg"><div id="mic-meter-fill" class="mic-meter-fill"></div></div>
+          </div>
+          <label><input type="checkbox" id="voice-autosend" checked> 自動送出</label>
+          <label title="每筆指令結束自動清除上一輪模型上下文（多輪追問除外）"><input type="checkbox" id="agent-autoclear" checked> 清上下文</label>
+        </div>
+        <div id="voice-interim" class="voice-interim">就緒：按 🎤 或 Alt+V 說話；亦可用換行／分號（；）批次排隊多筆指令。</div>
+      </div>
+
+      <div class="queue-panel">
+        <div class="queue-head">
+          <span>📋 指令佇列 (FIFO)</span>
+          <div class="queue-actions">
+            <span id="queue-count" class="pill info">待執行 0</span>
+            <button id="btn-queue-clear" class="mini" title="清空排隊中的指令">🧹 清空</button>
+            <button id="btn-queue-abort" class="mini danger" title="中止目前任務並清空佇列">⏹ 中止</button>
+          </div>
+        </div>
+        <div id="queue-list" class="queue-list">
+          <div class="queue-empty">佇列空閒：可一次送出多筆指令依序執行。</div>
+        </div>
+      </div>
+
       <div class="chat" id="chat"></div>
+
       <div class="cmd-row">
-        <button id="mic" title="對機器人說話">🎤</button>
-        <input id="cmd-text" autocomplete="off">
+        <textarea id="cmd-text" rows="2" placeholder="對 S1 說…（Enter 送出，Shift+Enter 換行，分號 ； 可批次排隊）"></textarea>
         <button id="cmd-send" class="primary">送出</button>
       </div>
       <div class="presets" id="presets"></div>
     </div>
+
+    <!-- Teleop & Safety Interlock Panel -->
+    <div class="panel teleop-panel">
+      <div class="panel-head">
+        <h2>🎮 手動接管與防呆互鎖 <small id="teleop-target">（S1）</small></h2>
+        <span id="teleop-badge" class="pill info">AUTO 鎖定中</span>
+      </div>
+      <div class="teleop-modes">
+        <button id="btn-mode-auto" class="primary mini">AUTO 自動</button>
+        <button id="btn-mode-teleop" class="mini">TELEOP 手動接管</button>
+        <button id="btn-teleop-estop" class="danger mini">🛑 急停</button>
+      </div>
+      <div class="teleop-body">
+        <div class="dpad">
+          <span class="empty"></span>
+          <button id="dpad-up" data-dx="0" data-dy="-1" title="北移 (W / ↑)">▲<br><small>W</small></button>
+          <span class="empty"></span>
+          <button id="dpad-left" data-dx="-1" data-dy="0" title="西移 (A / ←)">◀<br><small>A</small></button>
+          <button id="dpad-stop" class="danger" title="急停 (Space)">■</button>
+          <button id="dpad-right" data-dx="1" data-dy="0" title="東移 (D / →)">▶<br><small>D</small></button>
+          <span class="empty"></span>
+          <button id="dpad-down" data-dx="0" data-dy="1" title="南移 (S / ↓)">▼<br><small>S</small></button>
+          <span class="empty"></span>
+        </div>
+        <div class="teleop-side">
+          <button id="btn-teleop-work" class="mini" title="手動觸發清潔周圍或手臂夾取／放下 (E)">🧹 手動清潔／夾取 (E)</button>
+          <div id="teleop-msg" class="teleop-msg">防呆保護：AUTO 模式下方向鍵與 WASD 自動鎖定，避免干擾排程；切至 TELEOP 即可駕駛（Space 急停永遠有效）。</div>
+        </div>
+      </div>
+    </div>
+
     <div class="panel">
       <h2>機器人狀態與故障注入</h2>
       <div id="robots"></div>

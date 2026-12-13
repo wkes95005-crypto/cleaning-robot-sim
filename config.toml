@@ -36,8 +36,13 @@ track_contamination = true  # 踩過未清液體造成二次沾染
 cost_policy = "smart"    # smart：BFS 實際路程 + 防滑緊急度 + 能源可行性；manhattan：簡化曼哈頓距離
 patrol_policy = "adaptive"  # adaptive：UCB 熱區自適應巡邏；round_robin：固定輪詢
 path_planner = "whca"    # whca：時空預約協同 A*（防窄道死鎖）；reactive：單步預約 + 超時繞道
+global_planner = "astar" # astar：啟發式 A*；dijkstra：無啟發式最短路；wastar：加權 A*
+local_controller = "pure_pursuit"  # Webots 物理差速模式區域控制器：pure_pursuit | dwb
 whca_horizon = 12        # WHCA* 時空視窗步數
 crowd_avoid = true       # 例行任務避開擁擠區域
+tandem_follow = false    # true：掃拖編隊跟隨（M1 跟隨在掃地機身後即時接力拖地）
+self_heal = true         # true：閉環異常自癒（受阻自動叫 A1 清障礙、窄道頻繁讓行自動升 WHCA*）
+track_search = false     # true：記錄路徑搜尋展開格供儀表板視覺化對照 A* vs Dijkstra
 
 [comms]                  # 無線通訊品質退化模擬（預設關閉；可調高 drop_rate 測試容錯）
 drop_rate = 0.0          # 一般遙測訊息隨機掉封包率（0.0 ~ 0.5）
@@ -45,11 +50,13 @@ jitter_ticks = 0         # 隨機延遲抖動（tick）
 weak_zones = ["倉儲區"]  # 訊號較弱區域（僅在 drop_rate > 0 或需要測試時啟用）
 weak_drop_rate = 0.0
 
-[planner]                # 中控台上的任務規劃器（LLM）
-backend = "ollama"       # ollama：本地 LLM（Ollama 沒開時自動改用規則）；rule：關鍵字規則（不需模型）
-model = "gemma3:4b"      # backend = "ollama" 時使用，例如 gemma3:4b、gemma3:12b、llama3.1:8b、phi4-mini
+[planner]                # 中控台上的閉環 AI 代理人與本地語言模型（支援儀表板免重啟熱切換）
+backend = "ollama"       # ollama：本地 LLM（Ollama 沒開時自動降級規則引擎）；openai_compat：相容 API；rule：純規則引擎
+provider = "ollama"      # ollama | openai_compat
+model = "gemma3:4b"      # 可於儀表板即時熱切換至 llama3.2:3b、gemma3:12b、phi4-mini 或 rule
 url = "http://localhost:11434"
 timeout = 60
+auto_clear_context = true  # 每筆指令執行完畢自動清除上一輪上下文（保留多輪澄清追問），防止小模型上下文膨脹
 
 [asr]                    # 每台機器人機上的語音轉文字
 backend = "whisper"      # whisper：儀表板 🎤 錄音交給本機 Whisper（.venv-asr，自動啟動）；text：只用打字或瀏覽器辨識

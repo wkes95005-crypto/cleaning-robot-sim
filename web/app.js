@@ -10,14 +10,25 @@ const ZONE_INDEX = {};
 const ZONE_TINT = ["#2b3a52", "#2f3d3a", "#3a3346", "#26303d", "#33402f", "#2c3540", "#3d3a2c",
                    "#2f3a4a", "#40332f", "#2e3f46", "#3a2e3d"];
 const STATE_LABEL = { idle: "待命", moving: "移動中", waiting: "讓行等待", cleaning: "清潔中",
-                      grasping: "夾取中", placing: "放置中", charging: "充電中", fault: "異常停機" };
+                      grasping: "夾取中", placing: "放置中", charging: "充電中", fault: "異常停機", teleop: "手動駕駛" };
 const LOG_CATS = { map: "建圖", voice: "語音", llm: "LLM", dispatch: "派工", vision: "辨識", obstacle: "障礙",
                    energy: "電量", conflict: "衝突", fault: "故障", clean: "清潔", env: "環境" };
 const PRESETS = {
-  sweeper: ["去掃貨架A區", "這裡有人打翻飲料，處理一下", "先清理生鮮區，避開地上的電線，最後再掃收銀區", "10秒後去掃收銀區"],
-  mopper: ["入口地板濕了，拖一下", "去拖收銀區", "促銷區和入口同時拖地", "把那邊拖一下"],
+  sweeper: ["去掃貨架A區", "幫我找目前最髒的區域並去清理", "這裡有人打翻飲料，處理一下", "先清理生鮮區，避開地上的電線，最後再掃收銀區", "10秒後去掃收銀區"],
+  mopper: ["入口地板濕了，拖一下", "找離我最近的液體去拖", "開啟掃拖跟隨模式", "促銷區和入口同時拖地", "把那邊拖一下"],
   arm: ["貨架B區有紙箱擋路，請搬開", "去巡查促銷區有沒有障礙物"],
-  common: ["現在哪裡還沒掃？", "回報電量跟水箱", "把促銷區圍起來當施工禁區", "解除促銷區禁區", "取消收銀區的任務", "停下來", "繼續工作", "全部回充電站待命"],
+  common: [
+    "開啟掃拖跟隨；切到 Dijkstra 全域規劃；清理最髒的區域",
+    "現在哪裡還沒掃？",
+    "回報電量跟水箱",
+    "把促銷區圍起來當施工禁區",
+    "解除促銷區禁區",
+    "前往座標 (24, 15) 清理",
+    "停下來",
+    "繼續工作",
+    "全部回充電站待命",
+    "急停",
+  ],
 };
 const TTS_PROFILE = {
   A1: { pitch: 0.85, rate: 1.02 },
@@ -35,6 +46,9 @@ let lastLogKey = "";
 let selected = null;
 let lastChatKey = "";
 let lastSpokenKey = "";
+let lastAgentKey = "";
+let lastTeleopKey = "";
+let toggleVoiceFn = null;
 const DISP = {};
 const HIST = {};
 const CLOCK = { tps: 0, rate: 6, win: null, tick: 0, anchor: null, rt: null, lastMs: null };
@@ -117,23 +131,103 @@ function setupLogFilters() {
   }
 }
 
+function isTypingField() {
+  const el = document.activeElement;
+  if (!el) return false;
+  const tag = (el.tagName || "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function selectedRobotObj() {
+  return STATE && STATE.robots ? STATE.robots.find((r) => r.id === selected) : null;
+}
+
+async function triggerEstop(rid = null) {
+  const out = await api("/api/teleop", { action: "estop", robot: rid });
+  setTeleopNotice(out.message || "已緊急停止", true);
+}
+
+function setTeleopNotice(text, warn = false) {
+  const el = document.getElementById("teleop-msg");
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle("warn", !!warn);
+}
+
+async function sendTeleopStep(dx, dy) {
+  const r = selectedRobotObj();
+  if (!r) return;
+  if (r.control_mode !== "teleop") {
+    setTeleopNotice(`防呆鎖定：${r.id} 目前為 AUTO 自動模式，已阻擋手動移動！請先切至 TELEOP 模式。`, true);
+    return;
+  }
+  const v = dy !== 0 ? (dy < 0 ? 0.42 : -0.32) : 0.0;
+  const w = dx !== 0 ? (dx < 0 ? 1.2 : -1.2) : 0.0;
+  const out = await api("/api/teleop", { action: "move", robot: r.id, dx, dy, v, w });
+  setTeleopNotice(out.message || (out.ok ? "已移動" : "無法移動"), !out.ok);
+}
+
+async function sendTeleopWork() {
+  const r = selectedRobotObj();
+  if (!r) return;
+  if (r.control_mode !== "teleop") {
+    setTeleopNotice(`防呆鎖定：${r.id} 目前為 AUTO 自動模式，請先切至 TELEOP 模式。`, true);
+    return;
+  }
+  const out = await api("/api/teleop", { action: "work", robot: r.id });
+  setTeleopNotice(out.message || "", !out.ok);
+}
+
 function setupControls() {
   document.addEventListener("keydown", (e) => {
-    const typing = document.activeElement && (document.activeElement.id === "cmd-text" || document.activeElement.id === "zone-name");
+    // Alt+V toggles Chinese voice input anywhere
+    if (e.altKey && e.key.toLowerCase() === "v") {
+      e.preventDefault();
+      if (toggleVoiceFn) toggleVoiceFn();
+      return;
+    }
+    const typing = isTypingField();
+    if (!typing && e.code === "Space") {
+      e.preventDefault();
+      triggerEstop(null);
+      return;
+    }
     const n = Number(e.key);
     if ((!typing || e.altKey) && n >= 1 && n <= MAP.fleet.length) {
       e.preventDefault();
       selectRobot(MAP.fleet[n - 1].id, false);
+      return;
+    }
+    if (typing) return;
+    const k = e.key.toLowerCase();
+    const moveMap = {
+      w: [0, -1], arrowup: [0, -1],
+      s: [0, 1], arrowdown: [0, 1],
+      a: [-1, 0], arrowleft: [-1, 0],
+      d: [1, 0], arrowright: [1, 0],
+    };
+    if (moveMap[k]) {
+      e.preventDefault();
+      sendTeleopStep(moveMap[k][0], moveMap[k][1]);
+    } else if (k === "e") {
+      e.preventDefault();
+      sendTeleopWork();
     }
   });
   document.getElementById("cmd-send").onclick = sendCommand;
-  document.getElementById("cmd-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) sendCommand(); });
+  document.getElementById("cmd-text").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendCommand();
+    }
+  });
+  document.getElementById("btn-estop").onclick = () => triggerEstop(null);
   document.getElementById("btn-pause").onclick = () => api("/api/control", { action: STATE && STATE.paused ? "resume" : "pause" });
   document.getElementById("events-on").onchange = (e) => api("/api/control", { action: "events", on: e.target.checked });
   document.getElementById("btn-event").onclick = () => api("/api/control", { action: "events", fire: true });
   document.getElementById("people-on").onchange = (e) => api("/api/policy", { people: e.target.checked });
   document.getElementById("btn-step").onclick = () => api("/api/control", { action: "step" });
-  document.getElementById("btn-reset").onclick = () => { lastLogKey = ""; exitReplay(); api("/api/control", { action: "reset" }); };
+  document.getElementById("btn-reset").onclick = () => { lastLogKey = ""; lastChatKey = ""; exitReplay(); api("/api/control", { action: "reset" }); };
   const speed = document.getElementById("speed");
   speed.oninput = () => {
     document.getElementById("speed-val").textContent = speed.value;
@@ -155,11 +249,39 @@ function setupControls() {
     if (out.ok) await loadMapInfo();
   };
 
-  // Live policy selectors
+  // Live policy & algorithm selectors
+  document.getElementById("pol-global").onchange = (e) => api("/api/policy", { global_planner: e.target.value });
+  document.getElementById("pol-path").onchange = (e) => api("/api/policy", { path: e.target.value });
+  document.getElementById("pol-local").onchange = (e) => api("/api/policy", { local_controller: e.target.value });
   document.getElementById("pol-patrol").onchange = (e) => api("/api/policy", { patrol: e.target.value });
   document.getElementById("pol-dispatch").onchange = (e) => api("/api/policy", { dispatch: e.target.value });
-  document.getElementById("pol-path").onchange = (e) => api("/api/policy", { path: e.target.value });
+  document.getElementById("pol-tandem").onchange = (e) => api("/api/policy", { tandem_follow: e.target.checked });
+  document.getElementById("pol-selfheal").onchange = (e) => api("/api/policy", { self_heal: e.target.checked });
+  document.getElementById("show-search").onchange = (e) => api("/api/policy", { track_search: e.target.checked });
   document.getElementById("pol-drop").onchange = (e) => api("/api/policy", { drop_rate: Number(e.target.value) });
+
+  // Agent model hot-switch & FIFO queue controls
+  document.getElementById("btn-refresh-models").onclick = () => api("/api/agent/model", { refresh: true });
+  document.getElementById("btn-queue-clear").onclick = () => api("/api/agent/queue", { action: "clear" });
+  document.getElementById("btn-queue-abort").onclick = () => api("/api/agent/queue", { action: "abort" });
+  document.getElementById("agent-autoclear").onchange = (e) =>
+    api("/api/agent/queue", { action: "config", auto_clear_context: e.target.checked });
+
+  // Teleop & Safety Interlock controls
+  document.getElementById("btn-mode-auto").onclick = async () => {
+    const out = await api("/api/teleop", { action: "mode", robot: selected, mode: "auto" });
+    setTeleopNotice(out.message || "", !out.ok);
+  };
+  document.getElementById("btn-mode-teleop").onclick = async () => {
+    const out = await api("/api/teleop", { action: "mode", robot: selected, mode: "teleop" });
+    setTeleopNotice(out.message || "", !out.ok);
+  };
+  document.getElementById("btn-teleop-estop").onclick = () => triggerEstop(selected);
+  document.getElementById("dpad-stop").onclick = () => triggerEstop(null);
+  document.getElementById("btn-teleop-work").onclick = sendTeleopWork;
+  for (const b of document.querySelectorAll(".dpad button[data-dx]")) {
+    b.onclick = () => sendTeleopStep(Number(b.dataset.dx), Number(b.dataset.dy));
+  }
 
   // Remap two-click guard
   const remap = document.getElementById("btn-remap");
@@ -180,6 +302,13 @@ function setupControls() {
     api("/api/control", { action: "remap" });
   };
 }
+
+window.switchModel = (model) => {
+  api("/api/agent/model", { model, background: true });
+};
+window.removeQueueItem = (id) => {
+  api("/api/agent/queue", { action: "remove", id });
+};
 
 // ------------------------------------------------------------------ replay & exports
 function setupReplay() {
@@ -320,6 +449,7 @@ function selectRobot(rid, focusInput = true) {
     presets.append(b);
   }
   lastChatKey = "";
+  lastTeleopKey = "";
   if (STATE) render();
   if (focusInput) input.focus();
 }
@@ -436,29 +566,88 @@ function streamCamera(img, robotId, fps, active, onFrame) {
 function setupMic() {
   const btn = document.getElementById("mic");
   const input = document.getElementById("cmd-text");
+  const micSel = document.getElementById("mic-select");
+  const detectBtn = document.getElementById("btn-detect-mic");
+  const meterFill = document.getElementById("mic-meter-fill");
+  const interimEl = document.getElementById("voice-interim");
+  const autoSendEl = document.getElementById("voice-autosend");
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const canRecord = !!(navigator.mediaDevices && window.MediaRecorder);
   let useWhisper = MAP.asr_audio && canRecord;
   let stopRecording = null;
+  let meterStop = null;
 
-  const status = (text) => { input.placeholder = text; };
+  const setInterim = (text) => { if (interimEl) interimEl.textContent = text; };
+  const setMeter = (pct) => { if (meterFill) meterFill.style.width = `${Math.max(0, Math.min(100, pct))}%`; };
+
+  async function refreshMicrophones(askPerm = false) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+      setInterim("瀏覽器不支援列舉麥克風裝置。");
+      return;
+    }
+    try {
+      if (askPerm && navigator.mediaDevices.getUserMedia) {
+        const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+        s.getTracks().forEach((t) => t.stop());
+      }
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const mics = devs.filter((d) => d.kind === "audioinput");
+      const prev = micSel.value;
+      micSel.innerHTML = `<option value="">🎙️ 系統預設麥克風</option>` + mics.map((m, i) =>
+        `<option value="${escapeHtml(m.deviceId)}">${escapeHtml(m.label || `麥克風 #${i + 1}`)}</option>`
+      ).join("");
+      if (mics.some((m) => m.deviceId === prev)) micSel.value = prev;
+      if (askPerm) setInterim(`已偵測到 ${mics.length} 組麥克風裝置，可於選單切換後按 🎤 或 Alt+V 說話。`);
+    } catch (e) {
+      setInterim("無法存取麥克風：請於瀏覽器網址列允許麥克風權限。");
+    }
+  }
+  if (detectBtn) detectBtn.onclick = () => refreshMicrophones(true);
+  refreshMicrophones(false);
+
+  function startAudioMeter(stream) {
+    try {
+      const ctxA = new AudioContext();
+      const analyser = ctxA.createAnalyser();
+      analyser.fftSize = 512;
+      ctxA.createMediaStreamSource(stream).connect(analyser);
+      const buf = new Float32Array(analyser.fftSize);
+      const iv = setInterval(() => {
+        analyser.getFloatTimeDomainData(buf);
+        const rms = Math.sqrt(buf.reduce((a, v) => a + v * v, 0) / buf.length);
+        setMeter(Math.min(100, rms * 420));
+      }, 60);
+      return () => { clearInterval(iv); setMeter(0); ctxA.close().catch(() => {}); };
+    } catch (_) {
+      return () => setMeter(0);
+    }
+  }
+
   const idle = () => {
     btn.classList.remove("listening", "busy");
+    btn.textContent = "🎤 語音輸入";
+    if (meterStop) { meterStop(); meterStop = null; }
+    setMeter(0);
     const r = MAP.fleet.find((f) => f.id === selected);
-    status(`對 ${selected}（${r.label}）說…`);
+    if (r) input.placeholder = `對 ${selected}（${r.label}）說…（Enter 送出，Shift+Enter 換行，分號 ； 可批次排隊）`;
   };
   const title = () => {
-    btn.title = useWhisper ? "按一下開始說話，停頓約 1 秒自動送出（本機 Whisper 辨識，不上網）"
-                           : "用瀏覽器的語音辨識代替機器人麥克風";
+    btn.title = useWhisper ? "按一下或 Alt+V 開始說話，停頓約 1 秒自動送出（本機 Whisper 辨識，不上網）"
+                           : "按一下或 Alt+V 使用瀏覽器繁體中文語音辨識";
   };
   title();
+
+  function audioConstraints() {
+    const devId = micSel && micSel.value ? { exact: micSel.value } : undefined;
+    return { audio: { ...(devId ? { deviceId: devId } : {}), channelCount: 1, echoCancellation: true, noiseSuppression: true } };
+  }
 
   async function recordWithWhisper() {
     let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+      stream = await navigator.mediaDevices.getUserMedia(audioConstraints());
     } catch (e) {
-      status("無法使用麥克風：請允許瀏覽器存取麥克風");
+      setInterim("無法使用麥克風：請允許瀏覽器存取麥克風。");
       return;
     }
     const rid = selected;
@@ -474,53 +663,91 @@ function setupMic() {
     const watch = setInterval(() => {
       analyser.getFloatTimeDomainData(buf);
       const rms = Math.sqrt(buf.reduce((a, v) => a + v * v, 0) / buf.length);
+      setMeter(Math.min(100, rms * 420));
       const now = performance.now();
       if (rms > 0.02) { spoke = true; quietSince = now; }
       if ((spoke && now - quietSince > 1100) || now - started > 10000 || (!spoke && now - started > 5000)) finish();
-    }, 100);
+    }, 80);
     function finish() { if (rec.state === "recording") rec.stop(); }
     stopRecording = finish;
     rec.onstop = async () => {
       clearInterval(watch); stopRecording = null;
-      stream.getTracks().forEach((t) => t.stop()); ctxA.close();
-      if (!spoke) return idle();
+      stream.getTracks().forEach((t) => t.stop()); ctxA.close().catch(() => {});
+      setMeter(0);
+      if (!spoke) { setInterim("未偵測到人聲，請再試一次。"); return idle(); }
       btn.classList.remove("listening"); btn.classList.add("busy");
-      status("本機 Whisper 辨識中…");
+      btn.textContent = "⏳ 辨識中…";
+      setInterim("本機 Whisper 離線語音辨識中…");
       try {
         const res = await fetch(`/api/voice?robot=${encodeURIComponent(rid)}`, {
           method: "POST", body: new Blob(chunks, { type: rec.mimeType }) });
         const out = await res.json();
         if (res.status === 503 || res.status === 409) {
           useWhisper = false; title(); idle();
-          status("本機 Whisper 沒有開，改用瀏覽器語音辨識，再按一次 🎤");
+          setInterim("本機 Whisper 未開啟，已切換為瀏覽器語音辨識，請再按一次 🎤。");
           return;
         }
         idle();
-        if (!out.text) status("沒有聽清楚，請再說一次");
-      } catch (e) { idle(); status("語音送出失敗"); }
+        if (out.text) setInterim(`Whisper 辨識完成（${out.ms}ms）：「${out.text}」`);
+        else setInterim("沒有聽清楚，請再說一次。");
+      } catch (e) { idle(); setInterim("語音送出失敗。"); }
     };
     rec.start();
     btn.classList.add("listening");
-    status("錄音中…說完停頓一下就會送出");
+    btn.textContent = "⏹ 停止錄音";
+    setInterim("錄音中…請說話，停頓約 1 秒自動送出。");
   }
 
-  function recognizeInBrowser() {
-    if (!SR) return status("這個瀏覽器不支援語音辨識，請用打字輸入");
+  async function recognizeInBrowser() {
+    if (!SR) return setInterim("這個瀏覽器不支援語音辨識，請使用 Chrome 或改用打字輸入。");
+    let meterStream = null;
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      try {
+        meterStream = await navigator.mediaDevices.getUserMedia(audioConstraints());
+        meterStop = startAudioMeter(meterStream);
+      } catch (_) {}
+    }
     const rec = new SR();
-    rec.lang = "zh-TW"; rec.interimResults = false;
-    rec.onresult = (e) => { input.value = e.results[0][0].transcript; sendCommand(); };
-    rec.onend = idle; rec.onerror = idle;
+    rec.lang = "zh-TW"; rec.interimResults = true;
+    let finalText = "";
+    rec.onresult = (e) => {
+      let interim = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const t = e.results[i][0].transcript;
+        if (e.results[i].isFinal) finalText += t;
+        else interim += t;
+      }
+      setInterim(`辨識中：${finalText || interim}`);
+      if (finalText) {
+        input.value = finalText.trim();
+        if (autoSendEl && autoSendEl.checked) {
+          sendCommand();
+          finalText = "";
+        }
+      }
+    };
+    const cleanup = () => {
+      if (meterStream) { meterStream.getTracks().forEach((t) => t.stop()); meterStream = null; }
+      stopRecording = null;
+      idle();
+    };
+    rec.onend = cleanup;
+    rec.onerror = (ev) => { setInterim(`語音辨識提示：${ev.error}`); cleanup(); };
     stopRecording = () => rec.stop();
     btn.classList.add("listening");
+    btn.textContent = "⏹ 停止收音";
+    setInterim("聆聽中（繁體中文 zh-TW）…請對麥克風說話。");
     rec.start();
   }
 
   if (!useWhisper && !SR) { btn.disabled = true; return; }
-  btn.onclick = () => {
+  const toggleVoice = () => {
     if (btn.classList.contains("busy")) return;
     if (stopRecording) return stopRecording();
     if (useWhisper) recordWithWhisper(); else recognizeInBrowser();
   };
+  toggleVoiceFn = toggleVoice;
+  btn.onclick = toggleVoice;
 }
 
 // ------------------------------------------------------------------ map interaction (click, drag zone/nogo, paint wall)
@@ -657,6 +884,11 @@ async function onMapClick(e) {
   if (tool === "none" || tool.startsWith("draw:")) return;
   const x = Math.floor(fx);
   const y = Math.floor(fy);
+  if (tool === "goto:clean") {
+    const out = await api("/api/goto", { robot: selected, x, y, clean_around: true });
+    if (!out.ok) setTeleopNotice(out.message || "無法前往該座標", true);
+    return;
+  }
   const [kind, type] = tool.split(":");
   await api("/api/spawn", { kind, type, x, y });
 }
@@ -877,6 +1109,16 @@ function drawState() {
     }
   }
 
+  // Path search expanded nodes overlay (A* vs Dijkstra visual comparison)
+  if (document.getElementById("show-search").checked) {
+    const selR = s.robots.find((r) => r.id === selected) || s.robots[0];
+    const exp = selR && selR.search_explored ? selR.search_explored : [];
+    if (exp.length) {
+      ctx.fillStyle = "rgba(168, 85, 247, 0.22)";
+      for (const [x, y] of exp) ctx.fillRect(...cellRect(x, y, 2));
+    }
+  }
+
   // Freshly mopped drying wet floor
   if (s.wet_floor && s.wet_floor.length) {
     for (const [x, y, rem] of s.wet_floor) {
@@ -956,6 +1198,20 @@ function drawState() {
   }
 
   const at = (r) => DISP[r.id] || r;
+  // Tandem follow tether (M1 -> active sweeper)
+  for (const r of s.robots) {
+    if (r.follow_target) {
+      const leader = s.robots.find((x) => x.id === r.follow_target);
+      if (leader) {
+        const p1 = at(r), p2 = at(leader);
+        ctx.strokeStyle = "#22d3ee"; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(p1.x * CS + CS / 2, p1.y * CS + CS / 2);
+        ctx.lineTo(p2.x * CS + CS / 2, p2.y * CS + CS / 2);
+        ctx.stroke(); ctx.setLineDash([]);
+      }
+    }
+  }
   for (const r of s.robots) {
     if (r.path && r.path.length) {
       ctx.strokeStyle = ROLE_COLOR[r.role]; ctx.globalAlpha = 0.45; ctx.lineWidth = 2; ctx.setLineDash([4, 4]);
@@ -967,12 +1223,27 @@ function drawState() {
       ctx.strokeStyle = ROLE_COLOR[r.role]; ctx.lineWidth = 1; ctx.strokeRect(...cellRect(nx, ny, 1));
     }
   }
+  const pulse = 0.5 + 0.5 * Math.sin(performance.now() / 160);
   for (const r of s.robots) {
     const { x: rx, y: ry } = at(r);
     const cx = rx * CS + CS / 2, cy = ry * CS + CS / 2;
     if (r.id === selected) {
       ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(cx, cy, 12, 0, Math.PI * 2); ctx.stroke();
+    }
+    if (r.control_mode === "teleop") {
+      ctx.strokeStyle = "#fb923c"; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(cx, cy, 14, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = "#fdba74"; ctx.font = "bold 9px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("手動", cx, cy - 16); ctx.textAlign = "left";
+    }
+    if (r.yield_info) {
+      ctx.strokeStyle = `rgba(250, 204, 21, ${(0.5 + 0.5 * pulse).toFixed(2)})`;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(cx, cy, 13 + pulse * 3, 0, Math.PI * 2); ctx.stroke();
+      const yLbl = r.yield_info.reason === "person" ? "禮讓顧客" : `讓行 ${r.yield_info.other}`;
+      ctx.fillStyle = "#fde047"; ctx.font = "bold 9.5px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(yLbl, cx, cy - 15); ctx.textAlign = "left";
     }
     if (document.getElementById("show-view").checked && r.view) drawView(r, cx, cy);
     ctx.fillStyle = r.fault ? "#ff5d5d" : ROLE_COLOR[r.role];
@@ -1001,7 +1272,8 @@ window.removeNoGo = (name) => {
 let lastRobotsKey = "";
 function renderRobots() {
   const tasks = Object.fromEntries(STATE.tasks.map((t) => [t.id, t]));
-  const key = JSON.stringify(STATE.robots.map((r) => [r.id, r.state, r.mode, r.task, Math.round(r.battery),
+  const key = JSON.stringify(STATE.robots.map((r) => [r.id, r.state, r.mode, r.control_mode, r.follow_target,
+    r.task, Math.round(r.battery),
     r.water === null ? null : Math.round(r.water), r.dustbin === null ? null : Math.round(r.dustbin),
     r.carrying, r.held, r.fault]));
   if (key === lastRobotsKey) return;
@@ -1009,7 +1281,9 @@ function renderRobots() {
   document.getElementById("robots").innerHTML = STATE.robots.map((r) => {
     const t = r.task && tasks[r.task];
     const doing = (r.fault ? `⚠ 異常（${r.fault}）　` : "") +
-      (r.held ? "⏸ 待命中　" : "") +
+      (r.control_mode === "teleop" ? "🎮 TELEOP 手動接管　" : "") +
+      (r.follow_target ? `🔗 跟隨 ${r.follow_target} 接力拖地　` : "") +
+      (r.held && r.control_mode !== "teleop" ? "⏸ 待命中　" : "") +
       (r.mode === "charge" ? "回充電站補給" : t ? `${r.task} ${t.title}` : r.mode === "park" ? "停靠" : "");
     const bat = r.battery < 25 ? "#ff5d5d" : "#3ccf8e";
     const binCol = (r.dustbin || 0) >= 80 ? "#ff9b5d" : "#c79a5b";
@@ -1060,7 +1334,9 @@ function renderTelemetryChart() {
     `<span class="kpi-chip">稼動率 <b>${kpi.utilization_pct ?? 0}%</b></span>` +
     `<span class="kpi-chip">總里程 <b>${kpi.total_dist_m ?? 0}m</b></span>` +
     `<span class="kpi-chip">能效 <b>${kpi.cleaned_per_pct_bat ?? 0}</b> 格/%電</span>` +
-    `<span class="kpi-chip">讓行 <b>${kpi.yields ?? 0}</b>（讓行人 ${kpi.person_yields ?? 0}）</span>`;
+    `<span class="kpi-chip">搜尋展開 <b>${kpi.avg_search_expanded ?? 0}</b> 格</span>` +
+    `<span class="kpi-chip">讓行 <b>${kpi.yields ?? 0}</b>（行人 ${kpi.person_yields ?? 0}）</span>` +
+    `<span class="kpi-chip">閉環自癒 <b>${kpi.self_heals ?? 0}</b></span>`;
 
   const c = document.getElementById("chart-telemetry");
   const g = c.getContext("2d");
@@ -1116,30 +1392,133 @@ function renderLog() {
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
 
+function renderAgentPanels() {
+  const ag = STATE.agent || {};
+  const key = JSON.stringify([ag.state, ag.detail, ag.model, ag.available_models, ag.switching,
+    ag.active_command, ag.queue, ag.auto_clear_context, ag.last_latency_ms, ag.llm_online]);
+  if (key === lastAgentKey) return;
+  lastAgentKey = key;
+
+  const mBadge = document.getElementById("agent-model-badge");
+  const sBadge = document.getElementById("agent-state-badge");
+  if (mBadge) mBadge.textContent = ag.model || "rule";
+  if (sBadge) {
+    const st = ag.state || "READY";
+    sBadge.textContent = ag.last_latency_ms ? `${st} (${ag.last_latency_ms}ms)` : st;
+    sBadge.className = "pill " + (st === "READY" ? "ok" : st === "OFFLINE" || st === "ERROR" ? "err" : "warn");
+  }
+
+  const avail = Array.from(new Set(["rule", ...(ag.available_models || []), ...(ag.model && ag.model !== "rule" ? [ag.model] : [])]));
+  const pills = document.getElementById("model-pills");
+  if (pills) {
+    pills.innerHTML = avail.map((m) =>
+      `<button class="model-pill ${m === ag.model ? "active" : ""}" ${ag.switching ? "disabled" : ""} onclick="switchModel('${escapeHtml(m)}')">${escapeHtml(m)}</button>`
+    ).join("");
+  }
+  const det = document.getElementById("model-detail");
+  if (det) det.textContent = ag.detail || "點選上方膠囊即時切換本機模型或規則引擎。";
+
+  const qCount = document.getElementById("queue-count");
+  const qList = document.getElementById("queue-list");
+  const active = ag.active_command;
+  const q = ag.queue || [];
+  if (qCount) qCount.textContent = `待執行 ${q.length}`;
+  if (qList) {
+    const rows = [];
+    if (active) {
+      rows.push(`<div class="queue-item active"><span>▶ [${escapeHtml(active.robot)}] ${escapeHtml(active.text)}</span><span>執行中</span></div>`);
+    }
+    q.forEach((it, idx) => {
+      rows.push(`<div class="queue-item"><span>${idx + 1}. [${escapeHtml(it.robot)}] ${escapeHtml(it.text)}</span>` +
+        `<button class="q-rm" onclick="removeQueueItem('${escapeHtml(it.id)}')" title="移除此筆">✕</button></div>`);
+    });
+    qList.innerHTML = rows.length ? rows.join("") : `<div class="queue-empty">佇列空閒：可用換行或分號（；）一次送出多筆指令依序執行。</div>`;
+  }
+  const ac = document.getElementById("agent-autoclear");
+  if (ac && document.activeElement !== ac) ac.checked = ag.auto_clear_context !== false;
+}
+
+function renderTeleop() {
+  const r = selectedRobotObj();
+  if (!r) return;
+  const isTeleop = r.control_mode === "teleop";
+  const key = `${r.id}:${isTeleop}:${r.state}:${r.fault}`;
+  if (key === lastTeleopKey) return;
+  lastTeleopKey = key;
+
+  const tgt = document.getElementById("teleop-target");
+  const badge = document.getElementById("teleop-badge");
+  const bAuto = document.getElementById("btn-mode-auto");
+  const bTeleop = document.getElementById("btn-mode-teleop");
+  const bWork = document.getElementById("btn-teleop-work");
+  if (tgt) tgt.textContent = `（${r.id} ${r.label}）`;
+  if (badge) {
+    badge.textContent = isTeleop ? "TELEOP 手動駕駛中" : "AUTO 鎖定中";
+    badge.className = "pill " + (isTeleop ? "warn" : "info");
+  }
+  if (bAuto) bAuto.classList.toggle("primary", !isTeleop);
+  if (bTeleop) bTeleop.classList.toggle("primary", isTeleop);
+  for (const b of document.querySelectorAll(".dpad button[data-dx]")) b.disabled = !isTeleop;
+  if (bWork) bWork.disabled = !isTeleop;
+}
+
+function renderTraceHtml(trace) {
+  if (!trace || !trace.events || !trace.events.length) return "";
+  const items = [];
+  for (const ev of trace.events) {
+    if (ev.type === "thought" && ev.thought) {
+      items.push(`<div class="trace-item t-thought">💭 [Step ${ev.step}] ${escapeHtml(ev.thought)}${ev.latency_ms ? ` (${ev.latency_ms}ms)` : ""}</div>`);
+    } else if (ev.type === "tool_call") {
+      items.push(`<div class="trace-item t-tool">🔧 [Step ${ev.step}] ${escapeHtml(ev.action)}(${escapeHtml(JSON.stringify(ev.args || {}))})</div>`);
+    } else if (ev.type === "observation") {
+      const ok = ev.result && ev.result.ok !== false;
+      const msg = (ev.result && (ev.result.message || ev.result.error)) || JSON.stringify(ev.result || {});
+      items.push(`<div class="trace-item ${ok ? "t-ok" : "t-err"}">${ok ? "✅" : "❌"} 觀測：${escapeHtml(String(msg).slice(0, 140))}</div>`);
+    }
+  }
+  if (!items.length) return "";
+  return `<details class="trace-box"><summary>🔍 展開 AI 推理與工具呼叫時間軸（${items.length} 步）</summary><div class="trace-list">${items.join("")}</div></details>`;
+}
+
 function renderTalk() {
   for (const b of document.querySelectorAll(".talk-tab")) {
     const r = STATE.robots.find((x) => x.id === b.dataset.id);
     if (!r) continue;
     const sub = b.querySelector(".sub");
     const label = MAP.fleet.find((f) => f.id === r.id).label;
-    sub.textContent = `${label}・${r.fault ? "異常" : r.held ? "待命中" : STATE_LABEL[r.state] || r.state}`;
+    const tag = r.control_mode === "teleop" ? "手動駕駛" : r.follow_target ? `跟隨 ${r.follow_target}` : r.fault ? "異常" : r.held ? "待命中" : (STATE_LABEL[r.state] || r.state);
+    sub.textContent = `${label}・${tag}`;
     b.classList.toggle("held", r.held || !!r.fault);
   }
   const msgs = STATE.chat.filter((m) => m.robot === selected);
-  const key = selected + ":" + msgs.length + (msgs.length ? msgs[msgs.length - 1].text : "");
+  const traces = (STATE.agent && STATE.agent.traces) || {};
+  const heals = (STATE.agent_events || []).filter((e) => e.type === "self_heal").slice(-3);
+  const key = selected + ":" + msgs.length + ":" + (msgs.length ? msgs[msgs.length - 1].text : "") + ":" + heals.length;
   if (key !== lastChatKey) {
     lastChatKey = key;
     const box = document.getElementById("chat");
-    box.innerHTML = msgs.length ? msgs.map((m) =>
-      `<div class="bubble ${m.from}"><span class="meta">${m.from === "user" ? `你 → ${m.robot}（機上 ASR 收音）` : m.robot}・${(m.tick * 0.5).toFixed(1)}s</span>${escapeHtml(m.text)}</div>`
-    ).join("") : `<div class="empty">還沒對 ${selected} 說過話。<br>可下達清潔、查詢狀態、預約排程、臨時禁區或多輪追問指令。</div>`;
+    const bubbles = msgs.map((m) => {
+      const meta = m.meta || {};
+      const tags = [];
+      if (meta.model) tags.push(`<span class="tag">${escapeHtml(meta.model)}</span>`);
+      if (meta.fast_path) tags.push(`<span class="tag fast">0ms 安全快道</span>`);
+      else if (meta.ms !== undefined) tags.push(`<span class="tag">${meta.ms}ms</span>`);
+      if (meta.prompt_tokens) tags.push(`<span class="tag">${meta.prompt_tokens}+${meta.completion_tokens || 0} tok</span>`);
+      if (meta.context_cleared) tags.push(`<span class="tag ctx">已清上下文</span>`);
+      const traceHtml = meta.mission_id && traces[meta.mission_id] ? renderTraceHtml(traces[meta.mission_id]) : "";
+      return `<div class="bubble ${m.from}"><span class="meta">${m.from === "user" ? `你 → ${m.robot}` : m.robot}・${(m.tick * 0.5).toFixed(1)}s ${tags.join("")}</span>${escapeHtml(m.text)}${traceHtml}</div>`;
+    });
+    for (const h of heals) {
+      bubbles.push(`<div class="bubble heal"><b>🩹 閉環自癒｜${escapeHtml(h.title || "自動恢復")}</b><br>${escapeHtml(h.message || "")}</div>`);
+    }
+    box.innerHTML = bubbles.length ? bubbles.join("") : `<div class="empty">還沒對 ${selected} 說過話。<br>可下達清潔、感測查最髒區域、切換演算法、批次排隊、預約排程或多輪追問指令。</div>`;
     box.scrollTop = box.scrollHeight;
   }
   // Browser TTS for newest robot reply (only in live mode)
   if (!replayMode && STATE.chat.length) {
     const last = STATE.chat[STATE.chat.length - 1];
     const spKey = `${last.tick}:${last.robot}:${last.text}`;
-    if (last.from === "robot" && spKey !== lastSpokenKey) {
+    if (last.from === "robot" && !(last.meta && last.meta.pending) && spKey !== lastSpokenKey) {
       if (lastSpokenKey !== "") speakReply(last.robot, last.text);
       lastSpokenKey = spKey;
     }
@@ -1177,9 +1556,14 @@ function render() {
   syncCheck("events-on", s.stats.events && s.stats.events.on);
   if (s.policies) {
     syncCheck("people-on", s.policies.people);
+    syncVal("pol-global", s.policies.global_planner);
+    syncVal("pol-path", s.policies.path);
+    syncVal("pol-local", s.policies.local_controller);
     syncVal("pol-patrol", s.policies.patrol);
     syncVal("pol-dispatch", s.policies.dispatch);
-    syncVal("pol-path", s.policies.path);
+    syncCheck("pol-tandem", s.policies.tandem_follow);
+    syncCheck("pol-selfheal", s.policies.self_heal);
+    syncCheck("show-search", s.policies.track_search);
   }
 
   // Update replay bar metadata
@@ -1207,6 +1591,8 @@ function render() {
   ).join("");
 
   renderTelemetryChart();
+  renderAgentPanels();
+  renderTeleop();
   renderRobots();
   renderTalk();
   renderTasks();

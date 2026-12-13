@@ -15,6 +15,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from .agent import AgentController
 from .mapping import OccupancyMap, bfs_distances
 from .pathfinding import chebyshev, neighbors8
 from .robots import ROLE_LABEL
@@ -55,10 +56,12 @@ class Task:
     created: int = 0
     hold_until: int = 0              # don't retry before this tick (target was unreachable)
     pinned: str | None = None        # only this robot may take it (a command spoken to that robot)
+    clean_around: bool = False       # for goto tasks: clean adjacent dirt upon arrival
 
     def payload(self):
         return {"id": self.id, "kind": self.kind, "waypoints": list(self.waypoints), "zone": self.zone,
-                "obstacle_id": self.obstacle_id, "target": self.target, "drop": self.drop}
+                "obstacle_id": self.obstacle_id, "target": self.target, "drop": self.drop,
+                "clean_around": self.clean_around}
 
     def covers(self, cell, zone_of):
         if self.zone and self.kind in ("sweep", "mop"):
@@ -87,13 +90,15 @@ def nearest_first(start, cells):
 
 
 class Console:
-    def __init__(self, sim, planner, dispatch_cfg=None):
+    def __init__(self, sim, planner, dispatch_cfg=None, planner_cfg=None):
         dcfg = dispatch_cfg or {}
         self.sim = sim
         self.planner = planner
         self.dispatch_policy = dcfg.get("cost_policy", "smart")       # smart | manhattan
         self.patrol_policy = dcfg.get("patrol_policy", "adaptive")    # adaptive | round_robin
         self.crowd_avoid = bool(dcfg.get("crowd_avoid", True))
+        self.tandem_follow = bool(dcfg.get("tandem_follow", False))   # M1 trails active sweeper
+        self.self_heal = bool(dcfg.get("self_heal", True))            # autonomous closed-loop recovery
 
         self.tasks = {}
         self._ids = itertools.count(1)
@@ -121,10 +126,19 @@ class Console:
         self._patrol_next = 0
         self._sent = {}             # (robot, topic) -> tick, to avoid repeating dock / park orders
         self._last_yield = {}
+        self._recent_yield_ticks = deque(maxlen=60)
         self._pool = ThreadPoolExecutor(max_workers=1)
         self._plans = []            # (future, robot id, zone, cell) while the LLM is thinking
         self.drop_reserved = set()
-        self.stats = {"cleaned": 0, "obstacles_cleared": 0, "commands": 0, "fault_recoveries": 0}
+        self.stats = {"cleaned": 0, "obstacles_cleared": 0, "commands": 0, "fault_recoveries": 0, "self_heals": 0}
+        inferred_pcfg = dict(planner_cfg or {})
+        if "backend" not in inferred_pcfg:
+            inferred_pcfg["backend"] = "rule" if getattr(planner, "synchronous", True) else "ollama"
+        if "model" not in inferred_pcfg and hasattr(planner, "model"):
+            inferred_pcfg["model"] = planner.model
+        if "url" not in inferred_pcfg and hasattr(planner, "url"):
+            inferred_pcfg["url"] = planner.url
+        self.agent = AgentController(self, inferred_pcfg)
 
         # Learned dirt heatmap & adaptive patrol stats
         self.heatmap = {}           # cell -> int sighting count
@@ -253,22 +267,7 @@ class Console:
         self.stats["commands"] += 1
         self.chat.append({"tick": self.tick, "robot": rid, "from": "user", "text": text})
         self._log("voice", f"{rid} 麥克風收音，機上 ASR 轉文字：「{text}」（位置：{zone}）")
-        role = self.sim.robot(rid).role
-        history = [m for m in self.chat if m["robot"] == rid][-6:]
-        context = {
-            "robot_zone": zone,
-            "heard_by": rid,
-            "heard_by_role": ROLE_LABEL[role],
-            "zones": list(self.zones),
-            "pending_clarify": self.dialog_pending.get(rid),
-            "history": history,
-        }
-        if self.planner.synchronous:
-            self._apply_plan(self.planner.plan(text, context), rid, zone, tuple(cell))
-        else:
-            self._log("llm", f"送交 {self.planner.name} 規劃中…")
-            self._say(rid, "收到，讓我想一下…")
-            self._plans.append((self._pool.submit(self.planner.plan, text, context), rid, zone, tuple(cell)))
+        self.agent.submit(rid, text, tuple(cell), zone, source="voice")
 
     def _on_dirt_detected(self, rid, cell, label, conf, near):
         cell = tuple(cell)
@@ -383,11 +382,41 @@ class Console:
         if t.kind == "clear":
             t.status, t.assignee, t.hold_until = "pending", None, self.tick + 150
         self._log("dispatch", f"{rid} 到不了 {self._where(cell)}，先跳過，路線改變後再試")
+        # Closed-loop self-healing: if a nearby movable obstacle blocks the target, dispatch A1 urgently
+        if self.self_heal and t.kind in ("sweep", "mop", "goto"):
+            target_z = self.zone_of(cell)
+            blocker_oid = None
+            best_d = 999
+            for oid, o in self.known_obstacles.items():
+                if o["stored"] or not o["movable"]:
+                    continue
+                d = chebyshev(tuple(o["cell"]), cell)
+                if d <= 5 or self.zone_of(o["cell"]) == target_z:
+                    if d < best_d:
+                        best_d, blocker_oid = d, oid
+            if blocker_oid is not None:
+                cid = self._ensure_clear_task(blocker_oid, priority=3)
+                if cid:
+                    self.stats["self_heals"] += 1
+                    msg = f"偵測到 {rid} 無法抵達 {self._where(cell)}，閉環自癒已優先派發 {cid} 請 A1 搬除擋路障礙"
+                    self._log("dispatch", f"🩹 [閉環自癒] {msg}")
+                    self.agent.record_self_heal("受阻障礙自癒派工", msg, robot=rid)
 
     def _on_yield(self, rid, to, cell):
+        self._recent_yield_ticks.append(self.tick)
         if self.tick - self._last_yield.get(rid, -999) > 20:
             self._last_yield[rid] = self.tick
             self._log("conflict", f"{rid} 在 {tuple(cell)} 前遇到 {to}，依優先序讓行並改走替代路徑")
+        # Closed-loop self-healing: auto-upgrade reactive avoidance -> WHCA* on repeated aisle deadlocks
+        if self.self_heal and self.sim.path_planner == "reactive":
+            recent_n = sum(1 for tk in self._recent_yield_ticks if self.tick - tk <= 60)
+            if recent_n >= 6:
+                self.sim.set_path_planner("whca")
+                self._recent_yield_ticks.clear()
+                self.stats["self_heals"] += 1
+                msg = f"短時間內累積 {recent_n} 次讓行衝突，閉環自癒已自動將多機避碰升級為 WHCA* 時空協同"
+                self._log("conflict", f"🩹 [閉環自癒] {msg}")
+                self.agent.record_self_heal("避碰演算法自動升級", msg, robot=rid)
 
     def _on_charged(self, rid):
         st = self.status.get(rid, {})
@@ -476,7 +505,7 @@ class Console:
                     "parallel": False, "who": item["who"]}
             self._apply_plan(plan, item["rid"], item["heard_zone"], item["heard_cell"])
 
-    def _apply_plan(self, plan, rid, heard_zone, heard_cell=None):
+    def _apply_plan(self, plan, rid, heard_zone, heard_cell=None, emit_chat=True):
         """Turn a plan into tasks or status replies. Supports multi-turn clarification & scheduling."""
         note = plan.get("note")
         self._log("llm", f"{self.planner.name} → {json.dumps(plan['steps'], ensure_ascii=False)}"
@@ -484,8 +513,10 @@ class Console:
                          + (f"（{note}）" if note else ""))
         if not plan["steps"]:
             self._log("llm", "聽不懂這句指令，沒有產生任務")
-            self._say(rid, "抱歉，我聽不懂這句指令，可以換個說法嗎？")
-            return
+            reply = "抱歉，我聽不懂這句指令，可以換個說法嗎？"
+            if emit_chat:
+                self._say(rid, reply)
+            return reply
 
         # Clear any old pending clarification unless this plan asks a new one
         if not any(s["action"] == "clarify" for s in plan["steps"]):
@@ -609,7 +640,10 @@ class Console:
             replies.append("地圖建好後就開始")
         prefix = "" if pure_query_or_clarify else "收到，"
         end = "" if (pure_query_or_clarify and replies and replies[-1].endswith("？")) else "。"
-        self._say(rid, prefix + "；".join(replies) + end)
+        full_reply = prefix + "；".join(replies) + end
+        if emit_chat:
+            self._say(rid, full_reply)
+        return full_reply
 
     def _answer_query(self, topic, zone=None):
         if topic == "energy":
@@ -681,8 +715,105 @@ class Console:
         self._log("dispatch", f"已取消任務：{', '.join(cancelled)}")
         return f"已取消{zone or ''}的 {len(cancelled)} 項任務（{', '.join(cancelled)}）"
 
-    def _say(self, rid, text):
-        self.chat.append({"tick": self.tick, "robot": rid, "from": "robot", "text": text})
+    def _say(self, rid, text, meta=None):
+        # Replace immediate pending placeholder bubble for the same robot when final answer arrives
+        if meta and not meta.get("pending") and self.chat:
+            for i in range(len(self.chat) - 1, max(-1, len(self.chat) - 6), -1):
+                m = self.chat[i]
+                if m["robot"] == rid and m["from"] == "robot" and (m.get("meta") or {}).get("pending"):
+                    del self.chat[i]
+                    break
+        entry = {"tick": self.tick, "robot": rid, "from": "robot", "text": text}
+        if meta:
+            entry["meta"] = meta
+        self.chat.append(entry)
+
+    def create_goto_task(self, rid, cell, clean_around=False):
+        r = self.sim.robot(rid)
+        zone = self.zone_of(cell)
+        title = f"前往座標 {tuple(cell)}（{zone}{'・清理周圍' if clean_around else ''}）"
+        t = self._new_task(
+            kind="goto",
+            role=r.role,
+            priority=3,
+            waypoints=[tuple(cell)],
+            pinned=rid,
+            source="voice",
+            clean_around=clean_around,
+            title=title,
+        )
+        self._log("dispatch", f"建立 {t.id} → {rid}：{title}")
+        return t.id
+
+    def apply_policy_updates(self, data):
+        """Unified live policy/algorithm switcher shared by HTTP API and AI Agent tools."""
+        applied = {}
+        sim = self.sim
+        if not isinstance(data, dict):
+            return applied
+        patrol = data.get("patrol") if "patrol" in data else data.get("patrol_policy")
+        if patrol is not None:
+            self.patrol_policy = "adaptive" if patrol == "adaptive" else "round_robin"
+            applied["patrol_policy"] = self.patrol_policy
+            self._log("dispatch", f"切換巡邏策略：{self.patrol_policy}")
+        dispatch = data.get("dispatch") if "dispatch" in data else data.get("dispatch_policy")
+        if dispatch is not None:
+            self.dispatch_policy = "smart" if dispatch == "smart" else "manhattan"
+            applied["dispatch_policy"] = self.dispatch_policy
+            self._log("dispatch", f"切換派工策略：{self.dispatch_policy}")
+        path = data.get("path") if "path" in data else data.get("path_planner")
+        if path is not None:
+            sim.set_path_planner(path)
+            applied["path_planner"] = sim.path_planner
+            self._log("dispatch", f"切換路徑協調：{sim.path_planner}")
+        gplan = data.get("global_planner")
+        if gplan is not None and sim.set_global_planner(gplan):
+            applied["global_planner"] = sim.global_planner
+            self._log("dispatch", f"切換全域規劃器：{sim.global_planner}")
+        lctrl = data.get("local_controller")
+        if lctrl is not None and sim.set_local_controller(lctrl):
+            applied["local_controller"] = sim.local_controller
+            self._log("dispatch", f"切換區域控制器：{sim.local_controller}")
+        if "tandem_follow" in data:
+            self.tandem_follow = bool(data["tandem_follow"])
+            if not self.tandem_follow:
+                for r in sim.robots:
+                    r.follow_target = None
+            applied["tandem_follow"] = self.tandem_follow
+            self._log("dispatch", f"掃拖編隊跟隨模式：{'開啟' if self.tandem_follow else '關閉'}")
+        if "self_heal" in data:
+            self.self_heal = bool(data["self_heal"])
+            applied["self_heal"] = self.self_heal
+            self._log("dispatch", f"異常閉環自癒：{'開啟' if self.self_heal else '關閉'}")
+        if "track_search" in data:
+            sim.track_search = bool(data["track_search"])
+            applied["track_search"] = sim.track_search
+        if "people" in data:
+            sim.people.enabled = bool(data["people"])
+            if not sim.people.enabled:
+                sim.people.clear()
+            applied["people"] = sim.people.enabled
+        if "crowd_avoid" in data:
+            self.crowd_avoid = bool(data["crowd_avoid"])
+            applied["crowd_avoid"] = self.crowd_avoid
+        if "liquid_spread" in data:
+            sim.physics["liquid_spread"] = bool(data["liquid_spread"])
+            applied["liquid_spread"] = sim.physics["liquid_spread"]
+        if "wet_dry" in data:
+            sim.physics["wet_dry_ticks"] = 30 if data["wet_dry"] else 0
+            applied["wet_dry"] = sim.physics["wet_dry_ticks"] > 0
+        if "drop_rate" in data:
+            sim.bus.drop_rate = max(0.0, min(0.5, float(data["drop_rate"])))
+            applied["drop_rate"] = sim.bus.drop_rate
+        return applied
+
+    def agent_snapshot(self):
+        snap = self.agent.status_snapshot()
+        snap["traces"] = self.agent.traces_snapshot()
+        return snap
+
+    def agent_events_snapshot(self):
+        return self.agent.events_snapshot()
 
     def _role_held(self, role):
         ids = [r.id for r in self.sim.robots if r.role == role]
@@ -839,6 +970,8 @@ class Console:
     def _ready(self, rid):
         st = self.status.get(rid)
         if rid in self.held or rid in self.faulted or not st or st["mode"] == "charge" or st["carrying"]:
+            return False
+        if st.get("control_mode") == "teleop":
             return False
         if st.get("fault") in ("stuck", "offline"):
             return False
@@ -1012,6 +1145,16 @@ class Console:
             t = self.current_task(r.id)
             if t:
                 t.status, t.assignee = ("cancelled" if t.kind == "patrol" else "pending"), None
+                if t.pinned == r.id and self.self_heal and t.kind != "patrol":
+                    peers = [x for x in self.sim.robots if x.id != r.id and x.role == r.role and self._ready(x.id)]
+                    if peers:
+                        t.pinned = None
+                        self.stats["self_heals"] += 1
+                        self.agent.record_self_heal(
+                            "低電量任務自癒交接",
+                            f"{r.id} {why} 回充，自動解除鎖定並將 {t.id} 交接給健康同型機器人",
+                            robot=r.id,
+                        )
                 kept = "" if t.kind == "patrol" else f"，{t.id} 放回任務黑板由其他機器接手"
             else:
                 kept = ""
@@ -1021,6 +1164,8 @@ class Console:
         for r in self.sim.robots:
             st = self.status.get(r.id)
             if (st and r.id not in self.faulted and st["state"] == "idle" and st["mode"] is None
+                    and st.get("control_mode", "auto") == "auto"
+                    and not st.get("follow_target")
                     and not self.current_task(r.id) and r.id not in self.held
                     and self._once(r.id, "park", every=10)):
                 self._send(r.id, "park")
@@ -1231,6 +1376,8 @@ class Console:
         util = (sum(r.active_ticks for r in self.sim.robots) /
                 max(1, self.tick * max(1, len(self.sim.robots)))) * 100.0
         yields = sum(r.yield_count for r in self.sim.robots)
+        tot_exp = sum(r.search_expansions for r in self.sim.robots)
+        tot_cnt = sum(r.search_count for r in self.sim.robots)
         return {
             "mttd_s": round(mttd, 1) if mttd is not None else None,
             "mttr_s": round(mttr, 1) if mttr is not None else None,
@@ -1239,6 +1386,8 @@ class Console:
             "cleaned_per_pct_bat": round(self.stats["cleaned"] / max(0.1, total_bat), 2),
             "yields": yields,
             "person_yields": self.sim.people.person_yields,
+            "avg_search_expanded": round(tot_exp / tot_cnt, 1) if tot_cnt else 0.0,
+            "self_heals": self.stats.get("self_heals", 0),
         }
 
     def map_view(self):

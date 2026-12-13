@@ -65,9 +65,13 @@ class Simulation:
         # Dispatch & MAPF policies
         dcfg = self.cfg.get("dispatch", {})
         self.path_planner = dcfg.get("path_planner", "whca")  # whca | reactive
+        self.global_planner = dcfg.get("global_planner", "astar")  # astar | dijkstra | wastar
+        self.local_controller = dcfg.get("local_controller", "pure_pursuit")  # pure_pursuit | dwb (Webots physics)
+        self.track_search = bool(dcfg.get("track_search", False))
         self.reservations = ReservationTable(horizon=int(dcfg.get("whca_horizon", 12))) if self.path_planner == "whca" else None
 
-        self.console = Console(self, make_planner(self.cfg.get("planner", {})), dispatch_cfg=dcfg)
+        self.console = Console(self, make_planner(self.cfg.get("planner", {})), dispatch_cfg=dcfg,
+                               planner_cfg=self.cfg.get("planner", {}))
         asr = make_asr(self.cfg.get("asr", {}))
         det_cfg = self.cfg.get("detector", {})
         detector = make_detector(det_cfg, self.seed)
@@ -108,6 +112,96 @@ class Simulation:
     def set_path_planner(self, mode):
         self.path_planner = "whca" if mode == "whca" else "reactive"
         self.reservations = ReservationTable(horizon=12) if self.path_planner == "whca" else None
+
+    def set_global_planner(self, algo):
+        algo = str(algo or "astar").strip().lower()
+        if algo not in ("astar", "dijkstra", "wastar"):
+            return False
+        self.global_planner = algo
+        for r in self.robots:
+            r.path = []
+        return True
+
+    def set_local_controller(self, ctrl):
+        ctrl = str(ctrl or "pure_pursuit").strip().lower()
+        if ctrl not in ("pure_pursuit", "dwb"):
+            return False
+        self.local_controller = ctrl
+        return True
+
+    def set_control_mode(self, rid, mode):
+        """Switch a robot between AUTO and TELEOP with safety interlock & human override guardrail."""
+        r = self.robot(rid)
+        if not r or mode not in ("auto", "teleop"):
+            return False, "無效的機器人或模式"
+        if r.control_mode == mode:
+            return True, f"{rid} 目前已在 {mode.upper()} 模式"
+        r.control_mode = mode
+        r.teleop_vel = (0.0, 0.0)
+        if mode == "teleop":
+            # Human Override Guardrail: safely release active task back to board & abort queued agent work
+            t = self.console._release(rid)
+            r.task, r.path, r.mode, r.follow_target = None, [], None, None
+            self.console.held.add(rid)
+            if hasattr(self.console, "agent") and self.console.agent:
+                self.console.agent.on_human_override(rid, reason="切換至 TELEOP 手動接管")
+            extra = f"（已安全釋放任務 {t.id} 交由其他機器接手）" if t else ""
+            self.console._log("dispatch", f"🎮 {rid} 切入 TELEOP 手動接管模式{extra}")
+            return True, f"{rid} 已切入 TELEOP 手動模式（可使用 WASD／方向鍵駕駛）"
+        # Returning to AUTO: stop any manual velocity & release hold
+        self.console.held.discard(rid)
+        r.state = "idle"
+        self.console._log("dispatch", f"🤖 {rid} 切回 AUTO 自動調度模式（手動鍵盤已防呆鎖定）")
+        return True, f"{rid} 已切回 AUTO 自動模式（手動控制已防呆鎖定）"
+
+    def teleop_move(self, rid, dx, dy):
+        r = self.robot(rid)
+        if not r:
+            return False, "找不到機器人"
+        if r.control_mode != "teleop":
+            return False, f"防呆鎖定：{rid} 目前為 AUTO 自動模式，請先切換為 TELEOP 手動模式再移動"
+        return r.teleop_move(dx, dy)
+
+    def teleop_action(self, rid):
+        r = self.robot(rid)
+        if not r:
+            return False, "找不到機器人"
+        if r.control_mode != "teleop":
+            return False, f"防呆鎖定：{rid} 目前為 AUTO 自動模式，請先切換為 TELEOP 手動模式"
+        return r.teleop_action()
+
+    def emergency_stop(self, rid=None, reason="手動急停"):
+        """Immediate (<10ms) emergency stop bypassing LLM: halts target(s) and clears agent queue."""
+        targets = [self.robot(rid)] if rid else list(self.robots)
+        targets = [r for r in targets if r is not None]
+        if not targets:
+            return False, "找不到目標機器人"
+        for r in targets:
+            r.teleop_vel = (0.0, 0.0)
+            r.path = []
+            r.follow_target = None
+            self.console._hold(r.id, go_home=False)
+        if hasattr(self.console, "agent") and self.console.agent:
+            self.console.agent.abort_all(reason=reason, robot_id=rid)
+        who = rid if rid else "全體機隊"
+        self.console._log("dispatch", f"🛑 緊急停止（{reason}）：{who}已立即煞停並清空待執行指令佇列")
+        return True, f"已緊急停止{who}（0ms 安全快速通道）"
+
+    def goto_cell(self, rid, cell, clean_around=False):
+        """Send a robot directly to arbitrary floor cell (x, y) (Click-to-Go or Agent pose goal)."""
+        r = self.robot(rid)
+        cell = (int(cell[0]), int(cell[1]))
+        if not r:
+            return False, "找不到機器人"
+        if not self.world.in_bounds(cell) or not self.console.map.is_free(cell):
+            return False, f"目標座標 {cell} 非可通行地面（牆壁或未探索）"
+        if cell in self.console.no_go_core or cell in self.console.custom_no_go:
+            return False, f"目標座標 {cell} 位於障礙或臨時禁區內"
+        if r.control_mode != "auto":
+            self.set_control_mode(rid, "auto")
+        self.console.held.discard(rid)
+        tid = self.console.create_goto_task(rid, cell, clean_around=clean_around)
+        return True, f"已指派 {rid} 前往座標 {cell}（任務 {tid}）"
 
     def set_fault(self, rid, fault):
         r = self.robot(rid)
@@ -224,6 +318,11 @@ class Simulation:
                 "scan": [[round(x, 1), round(y, 1)] for x, y in r.scan_ends[::2]] if self.lidar else [],
                 "dock": r.dock, "heading": round(r.heading, 3), "view": sorted(r.view),
                 "odometer_m": round(r.odometer * CELL_M, 1), "held": r.id in c.held,
+                "control_mode": r.control_mode,
+                "follow_target": r.follow_target,
+                "yield_info": r.yield_info if (r.yield_info and self.tick <= r.yield_info.get("until", -1)) else None,
+                "search_stats": r.last_search_stats,
+                "search_explored": r.last_search_explored if self.track_search else [],
                 "fault": r.fault or c.faulted.get(r.id),
             } for r in self.robots],
             "people": self.people.snapshot(),
@@ -255,11 +354,18 @@ class Simulation:
                 "patrol": c.patrol_policy,
                 "dispatch": c.dispatch_policy,
                 "path": self.path_planner,
+                "global_planner": self.global_planner,
+                "local_controller": self.local_controller,
                 "people": self.people.enabled,
                 "crowd_avoid": c.crowd_avoid,
+                "tandem_follow": getattr(c, "tandem_follow", False),
+                "self_heal": getattr(c, "self_heal", True),
+                "track_search": self.track_search,
                 "liquid_spread": self.physics["liquid_spread"],
                 "wet_dry": self.physics["wet_dry_ticks"] > 0,
             },
+            "agent": c.agent_snapshot() if hasattr(c, "agent_snapshot") else {},
+            "agent_events": c.agent_events_snapshot() if hasattr(c, "agent_events_snapshot") else [],
             "held": sorted(c.held),
             "avoid": sorted(c.avoid_kinds),
             "faulted": dict(c.faulted),

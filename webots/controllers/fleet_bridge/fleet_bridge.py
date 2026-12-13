@@ -49,6 +49,7 @@ class Bridge:
         self.tps = 4.0
         self.layout = cfg.get("sim", {}).get("layout", "supermarket")
         self.sim = Simulation(cfg, layout=self.layout)
+        self.sim.console.agent.bind_sim_lock(self.lock)
         self.recorder = Recorder(maxlen=600, every=2, enabled=True)
         self.frames_dir = os.environ.get("CLEANSIM_FRAMES", FRAMES_DIR)
         os.makedirs(self.frames_dir, exist_ok=True)
@@ -58,15 +59,26 @@ class Bridge:
             if layout:
                 self.layout = layout
             self.sim = Simulation(self.cfg, remap=remap, layout=self.layout)
+            self.sim.console.agent.bind_sim_lock(self.lock)
             self.recorder.clear()
 
 
 cfg = load_config(os.path.join(ROOT, "config.toml"))
 start_service(cfg.get("asr", {}))
 bridge = Bridge(cfg)
-server = ThreadingHTTPServer(("127.0.0.1", PORT), make_handler(bridge))
+server = None
+bound_port = PORT
+for cand in range(PORT, PORT + 11):
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", cand), make_handler(bridge))
+        bound_port = cand
+        break
+    except OSError:
+        continue
+if server is None:
+    raise RuntimeError(f"無法綁定 Webots 儀表板埠號 ({PORT}~{PORT + 10})")
 threading.Thread(target=server.serve_forever, daemon=True).start()
-print(f"[fleet] console running ({DRIVE_MODE} mode), dashboard at http://127.0.0.1:{PORT}")
+print(f"[fleet] console running ({DRIVE_MODE} mode), dashboard at http://127.0.0.1:{bound_port}")
 
 DETECT_FPS = 2
 yolo_py = os.path.join(ROOT, ".venv-yolo", "bin", "python")
@@ -244,8 +256,15 @@ while sup.step(dt) != -1:
                 heading[r.id] = math.atan2(by - ay, bx - ax)
             node = sup.getFromDef(r.id)
             if DRIVE_MODE == "physics" and cmd_tx:
-                # Radio target waypoint + arm lift flag; real wheels move the robot
-                cmd_tx.send(json.dumps({"id": r.id, "target": [bx, by], "carrying": bool(r.carrying)}).encode())
+                # Radio target waypoint, local controller (pure_pursuit/dwb), teleop velocity & arm lift
+                cmd_tx.send(json.dumps({
+                    "id": r.id,
+                    "target": [bx, by],
+                    "carrying": bool(r.carrying),
+                    "controller": sim.local_controller,
+                    "control_mode": r.control_mode,
+                    "teleop_vw": list(r.teleop_vel),
+                }).encode())
                 p = node.getPosition()
                 x, y = p[0], p[1]
             else:
